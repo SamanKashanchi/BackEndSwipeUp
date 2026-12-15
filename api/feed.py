@@ -2,12 +2,14 @@
 
 GET /feed
   Returns up to FEED_BATCH_SIZE unseen videos for an account, from the
-  creators it tracks (account_creators) and from its active keywords
-  (account_keywords -> video_keywords). Videos are ranked by breakout score
+  creators it tracks (account_creators), from the creators of the preset
+  niches it picked (account_preset_niches -> preset_niche_creators) and from
+  its active keywords (account_keywords -> video_keywords). Videos are ranked by breakout score
   (views vs. the usual views, see breakout_for) discounted by age, and a
   per-creator cooldown keeps one creator from filling a whole batch.
 
-  No niches and no embeddings. The previous slot-composed engine
+  No niche classification and no embeddings: a preset niche is only a fixed
+  creator list. The previous slot-composed engine
   (feed_pools.py / feed_slots.py / ranking.py) is left in the repo but is no
   longer called from here.
 
@@ -56,16 +58,29 @@ kw_videos AS (
       JOIN my_kw USING (keyword, platform)
      GROUP BY vk.video_id
 ),
+-- Creators of the preset niches this channel picked (0034). Not tracked
+-- creators: they come only through the niche.
+my_niche_creators AS (
+    SELECT pnc.creator_id, MIN(pn.name) AS niche_name
+      FROM account_preset_niches apn
+      JOIN preset_niches pn ON pn.niche_id = apn.niche_id AND pn.active
+      JOIN preset_niche_creators pnc ON pnc.niche_id = apn.niche_id
+     WHERE apn.account_id = %(account_id)s
+     GROUP BY pnc.creator_id
+),
 cand AS (
     SELECT v.video_id, v.niche_id, v.creator_id, v.platform, v.public_url,
            v.display_url, v.caption, v.hashtags, v.video_duration,
            v.views, v.likes, v.comments, v.shares, v.time_posted, v.scraped_at,
-           kv.matched_keyword, (ac.creator_id IS NOT NULL) AS tracked
+           kv.matched_keyword, (ac.creator_id IS NOT NULL) AS tracked,
+           nc.niche_name
       FROM videos v
       LEFT JOIN kw_videos kv ON kv.video_id = v.video_id
       LEFT JOIN account_creators ac
              ON ac.account_id = %(account_id)s AND ac.creator_id = v.creator_id
-     WHERE (ac.creator_id IS NOT NULL OR kv.video_id IS NOT NULL)
+      LEFT JOIN my_niche_creators nc ON nc.creator_id = v.creator_id
+     WHERE (ac.creator_id IS NOT NULL OR kv.video_id IS NOT NULL
+            OR nc.creator_id IS NOT NULL)
        AND NOT EXISTS (
            SELECT 1 FROM interactions i
             WHERE i.account_id = %(account_id)s AND i.video_id = v.video_id
@@ -102,7 +117,7 @@ SELECT cand.video_id, cand.niche_id, cand.creator_id, cand.platform, cand.public
        cand.views, cand.likes, cand.comments, cand.shares, cand.time_posted, cand.scraped_at,
        c.handle, c.creator_name, c.profile_picture_url,
        cand.matched_keyword, cand.tracked,
-       cb.med, cb.n, kb.med, kb.n
+       cb.med, cb.n, kb.med, kb.n, cand.niche_name
   FROM cand
   JOIN creators c ON c.creator_id = cand.creator_id
   LEFT JOIN creator_base cb ON cb.creator_id = cand.creator_id
@@ -140,6 +155,16 @@ def feed_score(ratio: float | None, age_days: float | None) -> float:
     return r / (1.0 + age / RECENCY_DAYS)
 
 
+def source_for(tracked: bool, niche_name: str | None, matched_keyword: str | None) -> str:
+    """Why a video is in the feed. The user's own creators win, then a picked
+    preset niche, then a keyword."""
+    if tracked:
+        return "creator"
+    if niche_name:
+        return "niche"
+    return "keyword"
+
+
 def _account_exists(account_id: str) -> bool:
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
@@ -153,13 +178,21 @@ def _account_exists(account_id: str) -> bool:
 GATHERING_WINDOW_MINUTES = 60
 _GATHERING_SQL = (
     "SELECT c.creator_id, c.platform, c.handle"
-    "  FROM account_creators ac"
-    "  JOIN creators c ON c.creator_id = ac.creator_id"
-    " WHERE ac.account_id = %s"
-    "   AND c.last_scraped_at IS NULL"
+    "  FROM ("
+    "    SELECT creator_id, added_at FROM account_creators WHERE account_id = %(account_id)s"
+    "    UNION ALL"
+    # Creators of a preset niche picked recently (0034).
+    "    SELECT pnc.creator_id, apn.added_at"
+    "      FROM account_preset_niches apn"
+    "      JOIN preset_niche_creators pnc ON pnc.niche_id = apn.niche_id"
+    "     WHERE apn.account_id = %(account_id)s"
+    "  ) src"
+    "  JOIN creators c ON c.creator_id = src.creator_id"
+    " WHERE c.last_scraped_at IS NULL"
     "   AND c.last_failure_at IS NULL"
-    "   AND ac.added_at > NOW() - %s * INTERVAL '1 minute'"
-    " ORDER BY ac.added_at, c.creator_id"
+    "   AND src.added_at > NOW() - %(window)s * INTERVAL '1 minute'"
+    " GROUP BY c.creator_id, c.platform, c.handle"
+    " ORDER BY MIN(src.added_at), c.creator_id"
 )
 
 
@@ -181,7 +214,7 @@ def _fetch_gathering(account_id: str) -> list[dict]:
     up". Keyword entries carry `keyword` and use "#<keyword>" as the handle."""
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(_GATHERING_SQL, (account_id, GATHERING_WINDOW_MINUTES))
+            cur.execute(_GATHERING_SQL, {"account_id": account_id, "window": GATHERING_WINDOW_MINUTES})
             rows = cur.fetchall()
             cur.execute(_GATHERING_KEYWORDS_SQL, (account_id, GATHERING_WINDOW_MINUTES))
             kw_rows = cur.fetchall()
@@ -211,7 +244,8 @@ def _row_to_candidate(row: tuple, now: datetime) -> dict:
     (video_id, niche_id, creator_id, platform, public_url, display_url, caption,
      hashtags, video_duration, views, likes, comments, shares,
      time_posted, scraped_at, handle, creator_name, profile_pic,
-     matched_keyword, tracked, creator_med, creator_n, kw_med, kw_n) = row
+     matched_keyword, tracked, creator_med, creator_n, kw_med, kw_n,
+     niche_name) = row
     views = int(views or 0)
     ratio, basis = breakout_for(views, creator_med, creator_n, kw_med, kw_n)
     when = time_posted or scraped_at
@@ -235,8 +269,9 @@ def _row_to_candidate(row: tuple, now: datetime) -> dict:
         "creator_handle":      handle,
         "creator_name":        creator_name,
         "creator_profile_pic": profile_pic,
-        "source":              "creator" if tracked else "keyword",
+        "source":              source_for(tracked, niche_name, matched_keyword),
         "matched_keyword":     matched_keyword,
+        "niche_name":          niche_name,
         "breakout_ratio":      ratio,
         "breakout_basis":      basis,
         "score":               feed_score(ratio, age_days),
@@ -372,9 +407,11 @@ def _shape_response_video(c: dict) -> dict:
         "score_structure": c.get("score_structure"),
         "score_text":      c.get("score_text"),
         "niche_id":        c.get("niche_id"),
-        # Why it's in the feed: a tracked creator, or one of the keywords.
+        # Why it's in the feed: a tracked creator, a picked preset niche,
+        # or one of the keywords.
         "source":          c.get("source", "creator"),
         "matched_keyword": c.get("matched_keyword"),
+        "niche_name":      c.get("niche_name"),
         # e.g. {"ratio": 8.2, "basis": "creator"} -> "8x usual views".
         "breakout": (
             {"ratio": round(c["breakout_ratio"], 1), "basis": c.get("breakout_basis")}
