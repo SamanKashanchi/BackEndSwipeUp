@@ -28,8 +28,11 @@ _cache_lock = threading.Lock()
 
 
 class SummaryOut(BaseModel):
-    summary: str        # what the video says, 1-2 sentences
-    points: list[str]   # up to 3 key points / beats, a few words each
+    about: str          # what the video is about, 1 plain sentence
+    hook: str           # the actual opening line, as said (short)
+    hook_type: str      # e.g. bold claim, question, shock stat
+    why_it_works: str   # why it holds attention, 1 sentence
+    beats: list[str]    # 3-5 beats in order, a few words each
 
 
 _SQL = (
@@ -49,18 +52,27 @@ def _summary(video_id: str, transcript: str, caption: str) -> dict | None:
             _cache.move_to_end(video_id)
             return _cache[video_id]
     out: SummaryOut = script._call(
-        "Here is the transcript of a short video"
-        f"{' and its caption' if caption else ''}.\n\n"
+        "You are a short-form video strategist breaking down a Reel for a creator "
+        "who wants to remake its idea.\n\n"
         f"Transcript:\n{script._clean(transcript, 4000)}\n\n"
         f"{('Caption: ' + script._clean(caption, 500)) if caption else ''}\n\n"
-        "For a creator deciding whether to remake it:\n"
-        "- summary: what the video says and how it hooks, in 1-2 plain sentences, max 40 words.\n"
-        "- points: up to 3 key points or beats in order, max 8 words each.\n"
-        "Do not quote long passages.",
+        "Return:\n"
+        "- about: what the video is about, one plain sentence, max 20 words.\n"
+        "- hook: the opening line as it is said in the first seconds, max 20 words.\n"
+        "- hook_type: 2-4 words naming the hook technique (e.g. bold claim, curiosity gap, shock stat).\n"
+        "- why_it_works: why viewers keep watching, one sentence, max 22 words.\n"
+        "- beats: 3-5 beats in the order they happen, max 8 words each.\n"
+        "Plain words, no hype, no emojis.",
         SummaryOut,
         model=SUMMARY_MODEL,
     )
-    res = {"text": out.summary.strip(), "points": [p.strip() for p in out.points if p.strip()][:3]}
+    beats = [b.strip() for b in out.beats if b.strip()][:5]
+    res = {
+        "about": out.about.strip(), "hook": out.hook.strip(), "hook_type": out.hook_type.strip(),
+        "why": out.why_it_works.strip(), "beats": beats,
+        # old shape, kept for clients that haven't updated
+        "text": out.about.strip(), "points": beats,
+    }
     with _cache_lock:
         _cache[video_id] = res
         while len(_cache) > _CACHE_MAX:

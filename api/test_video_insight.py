@@ -35,7 +35,7 @@ def client(monkeypatch):
 
     def fake(prompt, out_type, **kw):
         calls.append(kw)
-        return video_insight.SummaryOut(summary="Why late texts feel scary.", points=["Brain sees danger", "Old alarm"])
+        return video_insight.SummaryOut(about="Why late texts feel scary.", hook="Ever felt sick seeing a 2am text?", hook_type="relatable question", why_it_works="Everyone has felt it.", beats=["Brain sees danger", "Old alarm"])
     monkeypatch.setattr(script, "CLAUDE", fake)
     video_insight._cache.clear()
     app = FastAPI()
@@ -56,7 +56,8 @@ def test_insight_stats_breakout_summary(client):
     assert j["stats"]["views"] == 12000 and j["stats"]["views_per_hour"] == 1200
     assert j["stats"]["engagement"] == round((1200 + 10 + 5) / 12000, 4)
     assert j["breakout"]["basis"] == "creator" and j["breakout"]["ratio"] >= 10
-    assert j["summary"]["text"] == "Why late texts feel scary." and len(j["summary"]["points"]) == 2
+    assert j["summary"]["about"] == "Why late texts feel scary." and len(j["summary"]["beats"]) == 2
+    assert j["summary"]["hook_type"] == "relatable question" and j["summary"]["points"] == j["summary"]["beats"]
     assert client.calls[-1]["model"] == "claude-haiku-5-5"
     client.get("/account/acc1/videos/vi_5/insight")
     assert len(client.calls) == 1  # cached
