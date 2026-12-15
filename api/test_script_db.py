@@ -73,6 +73,10 @@ def test_save_list_get(client):
     one = client.get(f"/account/acc1/scripts/{s['script_id']}")
     assert one.status_code == 200 and one.json()["script_id"] == s["script_id"]
     assert client.get("/account/acc1/scripts/00000000-0000-0000-0000-000000000000").status_code == 404
+    assert client.delete(f"/account/acc1/scripts/{s['script_id']}").status_code == 204
+    assert client.get(f"/account/acc1/scripts/{s['script_id']}").status_code == 404
+    assert client.delete(f"/account/acc1/scripts/{s['script_id']}").status_code == 404
+    assert client.delete("/account/acc1/scripts/not-a-uuid").status_code == 404
 
 
 def test_save_rejects_bad_input(client):
