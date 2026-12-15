@@ -22,6 +22,8 @@ def client(monkeypatch):
         # Live has these columns (0001); the local test schema is trimmed.
         conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS shares INT DEFAULT 0")
         conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS time_posted TIMESTAMPTZ")
+        conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS insight_summary JSONB")
+        conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS insight_summary_at TIMESTAMPTZ")
         conn.execute("DELETE FROM videos WHERE video_id LIKE 'vi_%'")
         for i, views in enumerate([1000, 1200, 900, 1100, 1000, 12000]):
             conn.execute(
@@ -37,7 +39,6 @@ def client(monkeypatch):
         calls.append(kw)
         return video_insight.SummaryOut(about="Why late texts feel scary.", hook="Ever felt sick seeing a 2am text?", hook_type="relatable question", why_it_works="Everyone has felt it.", beats=["Brain sees danger", "Old alarm"])
     monkeypatch.setattr(script, "CLAUDE", fake)
-    video_insight._cache.clear()
     app = FastAPI()
     app.include_router(video_insight.router)
     app.dependency_overrides[verify_id_token] = lambda: "uid1"
@@ -59,8 +60,10 @@ def test_insight_stats_breakout_summary(client):
     assert j["summary"]["about"] == "Why late texts feel scary." and len(j["summary"]["beats"]) == 2
     assert j["summary"]["hook_type"] == "relatable question" and j["summary"]["points"] == j["summary"]["beats"]
     assert client.calls[-1]["model"] == "claude-haiku-5-5"
-    client.get("/account/acc1/videos/vi_5/insight")
-    assert len(client.calls) == 1  # cached
+    # stored in the DB: later calls (even summary=false) return it without AI
+    j2 = client.get("/account/acc1/videos/vi_5/insight?summary=false").json()
+    assert j2["summary"]["about"] == "Why late texts feel scary."
+    assert len(client.calls) == 1
 
 
 def test_insight_no_transcript_no_ai(client):
