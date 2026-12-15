@@ -18,9 +18,9 @@ in Postgres. Only the save route writes.
 The AI is Claude via the Anthropic API (ANTHROPIC_API_KEY env var on Cloud
 Run). Without the key every AI route answers 503.
 
-Known limit: videos.transcript is empty for every video today, so a saved
-Reel is described to Claude by its caption, hashtags and numbers only, not by
-what is said in it.
+Transcripts: ContentEngine transcribes each NEW video with Whisper during the
+scrape (videos.transcript). Older videos have none (no backfill), so for them a
+saved Reel is described to Claude by its caption, hashtags and numbers only.
 """
 from __future__ import annotations
 
