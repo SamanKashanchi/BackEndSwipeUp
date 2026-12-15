@@ -10,6 +10,7 @@ POST /script/hook-check  is an edited hook too slow? returns a warning + a fix
 POST /account/{id}/scripts      save a finished script (Postgres `scripts`, 0036)
 GET  /account/{id}/scripts      a channel's scripts, newest first
 GET  /account/{id}/scripts/{sid} one script
+DELETE /account/{id}/scripts/{sid} delete one script
 
 The AI calls are stateless: the app sends the "brief" (saved Reel or own idea,
 plus the niche) each time and we look up the Reel and the niche's top posts
@@ -694,3 +695,17 @@ def get_script(account_id: str, script_id: str, uid: str = Depends(verify_id_tok
     if r is None:
         raise HTTPException(status_code=404, detail="script not found")
     return _script_row(r)
+
+
+@router.delete("/account/{account_id}/scripts/{script_id}", status_code=204)
+def delete_script(account_id: str, script_id: str, uid: str = Depends(verify_id_token)) -> None:
+    """Delete one of this channel's scripts (Library → Created → Delete)."""
+    assert_account_owner(account_id, uid)
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", script_id):
+        raise HTTPException(status_code=404, detail="script not found")
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM scripts WHERE script_id = %s AND account_id = %s", (script_id, account_id))
+            gone = cur.rowcount
+    if not gone:
+        raise HTTPException(status_code=404, detail="script not found")
