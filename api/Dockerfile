@@ -17,5 +17,7 @@ ENV PORT=8080
 #   DATABASE_URL          Supabase Postgres session-pooler URL
 # OPTIONAL:
 #   FIREBASE_PROJECT_ID   defaults to reel-swipe-app
+#   ANTHROPIC_API_KEY     Claude key for /script/* (those routes 503 without it)
+#   SCRIPT_MODEL          defaults to claude-opus-5-5
 
 CMD exec uvicorn main:app --host 0.0.0.0 --port ${PORT}
