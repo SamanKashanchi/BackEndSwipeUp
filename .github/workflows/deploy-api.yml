@@ -1,7 +1,7 @@
 # Deploys swipeup-api to Cloud Run on every push to main that touches api/.
 # Auth is keyless (Workload Identity Federation): GitHub's OIDC token is
 # exchanged for the github-deployer service account. No key is stored.
-# Repo variable GCP_WIF_PROVIDER holds the provider resource name.
+# Provider + service account names below are not secrets.
 # Env vars on the service are kept as they are (no --set-env-vars).
 name: Deploy swipeup-api
 
@@ -32,7 +32,7 @@ jobs:
 
       - uses: google-github-actions/auth@v2
         with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          workload_identity_provider: projects/1023666874527/locations/global/workloadIdentityPools/github/providers/github
           service_account: github-deployer@reel-swipe-app.iam.gserviceaccount.com
 
       - uses: google-github-actions/setup-gcloud@v2
