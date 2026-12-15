@@ -1,11 +1,12 @@
 -- ============================================================
--- 0035 — Scripts (SwipeUp Animation) + transcript tracking
+-- 0036 — Scripts (SwipeUp Animation) + transcript tracking
 -- ============================================================
 -- 1. scripts: a channel's written video scripts (Create → Script step).
 --    Linked to the channel (accounts), the saved Reel it remakes (videos)
 --    and the preset niche used for examples (preset_niches).
 --    beats = JSON array of {"label": "...", "text": "..."} (5 beats today).
--- 2. videos: columns to track speech-to-text. videos.transcript already
+-- 2. videos: columns to track speech-to-text (written by the ContentEngine
+--    scrape, which runs Whisper on each new video). videos.transcript already
 --    exists (0001) and stays the place the text lives.
 --
 -- RLS ON with no policies: only swipeup-api and the Cloud Run jobs
@@ -43,8 +44,5 @@ ALTER TABLE scripts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE videos ADD COLUMN IF NOT EXISTS transcribed_at       TIMESTAMPTZ;
 ALTER TABLE videos ADD COLUMN IF NOT EXISTS transcript_language  TEXT;
 ALTER TABLE videos ADD COLUMN IF NOT EXISTS transcript_error     TEXT;
--- The transcription job picks videos with no attempt yet.
-CREATE INDEX IF NOT EXISTS videos_untranscribed_idx
-    ON videos (scraped_at DESC) WHERE transcribed_at IS NULL;
 
 COMMIT;

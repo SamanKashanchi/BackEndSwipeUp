@@ -1,6 +1,6 @@
 """Script save/list + context against a real Postgres (skipped without SCRIPT_TEST_DSN).
 
-Needs accounts, creators, videos, preset_niches(+creators) and migration 0035."""
+Needs accounts, creators, videos, preset_niches(+creators) and migration 0036."""
 import os
 
 import pytest

@@ -7,7 +7,7 @@ POST /script/build       the 5-beat script (beat 1 = the picked hook)
 POST /script/beat        rewrite one beat ("Redo")
 POST /script/hook-check  is an edited hook too slow? returns a warning + a fix
 
-POST /account/{id}/scripts      save a finished script (Postgres `scripts`, 0035)
+POST /account/{id}/scripts      save a finished script (Postgres `scripts`, 0036)
 GET  /account/{id}/scripts      a channel's scripts, newest first
 GET  /account/{id}/scripts/{sid} one script
 
@@ -582,7 +582,7 @@ def script_hook_check(body: HookCheckBody, uid: str = Depends(verify_id_token)) 
     return {"slow": out.slow, "warning": out.warning.strip(), "fixed_line": out.fixed_line.strip()}
 
 
-# ── Saved scripts (Postgres `scripts`, migration 0035) ───────────────────────
+# ── Saved scripts (Postgres `scripts`, migration 0036) ───────────────────────
 
 class SaveScriptBody(BaseModel):
     brief: Brief
