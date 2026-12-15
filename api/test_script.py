@@ -90,7 +90,7 @@ def test_build_keeps_hook_and_labels(client):
     assert j["beats"][0] == {"label": "Hook", "text": "My hook?"}
     assert [b["label"] for b in j["beats"]] == ["Hook", "Point 1", "Point 2", "Point 3", "Outro"]
     assert j["target_words"] == 70 and j["different_pct"] is not None
-    assert client.calls[-1][2] == {"effort": "medium"}
+    assert client.calls[-1][2] == {"effort": "medium", "model": None}
 
 
 def test_build_rejects_bad_length(client):
@@ -162,3 +162,21 @@ def test_prompts_carry_the_skill_sections(client):
     assert "### Contrarian (contrarian)" in hooks_prompt and "### Comparison (comparison)" in hooks_prompt
     assert '<feeling_guide name="Moved">' in build_prompt
     assert '<structure_guide name="Story">' in build_prompt and "retention killers" in build_prompt
+
+
+def test_model_override(client):
+    r = client.post("/script/source", json={"account_id": "acc1", "video_id": "v1", "model": "claude-haiku-5-5"})
+    assert r.status_code == 200, r.text
+    assert client.calls[-1][2]["model"] == "claude-haiku-5-5"
+    assert "ai" in r.json()
+    r = client.post("/script/hooks", json={"brief": BRIEF, "emotion": "surprised"})
+    assert client.calls[-1][2]["model"] is None  # default model
+    r = client.post("/script/source", json={"account_id": "acc1", "video_id": "v1", "model": "gpt-4"})
+    assert r.status_code == 422
+
+
+def test_usage_cost():
+    class U:  # mimics resp.usage
+        input_tokens, output_tokens = 1_000_000, 100_000
+    p_in, p_out = script.PRICES["claude-sonnet-5-5"]
+    assert round((U.input_tokens * p_in + U.output_tokens * p_out) / 1e6, 4) == 3.0
