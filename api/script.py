@@ -100,6 +100,11 @@ HookTypeId = Literal["secret_reveal", "question", "contrarian", "personal_experi
                      "case_study", "education", "comparison", "list"]
 StructureId = Literal["breakdown", "problem_solver", "listicle", "story"]
 
+# Models a request may ask for (used by the Studio model comparison page).
+# $ per million tokens (input, output). Unset = MODEL.
+ModelId = Literal["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0), "claude-haiku-5-5": (0.10, 0.50)}
+
 
 @router.get("/script/options")
 def script_options(uid: str = Depends(verify_id_token)) -> dict:
@@ -127,6 +132,7 @@ class Brief(BaseModel):
 class SourceBody(BaseModel):
     account_id: str = Field(..., min_length=1, max_length=200)
     video_id: str = Field(..., min_length=1, max_length=200)
+    model: ModelId | None = None
 
 
 class HooksBody(BaseModel):
@@ -134,6 +140,7 @@ class HooksBody(BaseModel):
     emotion: EmotionId
     hook_type: HookTypeId | None = None  # one extra type picked from "Other hook types"
     exclude: list[str] = Field(default_factory=list, max_length=30)  # lines already shown
+    model: ModelId | None = None
 
 
 class HookPick(BaseModel):
@@ -147,6 +154,7 @@ class BuildBody(BaseModel):
     hook: HookPick
     structure: StructureId
     length_sec: int = Field(30, ge=MIN_LEN, le=MAX_LEN)
+    model: ModelId | None = None
 
 
 class Beat(BaseModel):
@@ -162,12 +170,14 @@ class BeatBody(BaseModel):
     beats: list[Beat] = Field(..., min_length=5, max_length=5)
     index: int = Field(..., ge=0, le=4)
     instruction: str | None = Field(default=None, max_length=300)
+    model: ModelId | None = None
 
 
 class HookCheckBody(BaseModel):
     brief: Brief
     emotion: EmotionId
     line: str = Field(..., min_length=1, max_length=300)
+    model: ModelId | None = None
 
 
 # ── Claude output shapes ─────────────────────────────────────────────────────
@@ -270,7 +280,7 @@ def _anthropic_client():
     return _client
 
 
-def _claude(prompt: str, out_type, effort: str = "low", max_tokens: int = 4000):
+def _claude(prompt: str, out_type, effort: str = "low", max_tokens: int = 4000, model: str | None = None):
     """One structured Claude call. Returns an instance of out_type."""
     import anthropic
 
@@ -278,7 +288,7 @@ def _claude(prompt: str, out_type, effort: str = "low", max_tokens: int = 4000):
     t0 = time.monotonic()
     try:
         resp = client.messages.parse(
-            model=MODEL,
+            model=model or MODEL,
             max_tokens=max_tokens,
             system=SYSTEM,
             messages=[{"role": "user", "content": prompt}],
@@ -294,8 +304,16 @@ def _claude(prompt: str, out_type, effort: str = "low", max_tokens: int = 4000):
         log.warning("claude connection error: %s", exc)
         raise ScriptAIError(502, "AI request failed")
 
-    log.info("claude %s effort=%s %.1fs in=%s out=%s stop=%s", out_type.__name__, effort,
-             time.monotonic() - t0, resp.usage.input_tokens, resp.usage.output_tokens, resp.stop_reason)
+    used = model or MODEL
+    secs = time.monotonic() - t0
+    log.info("claude %s %s effort=%s %.1fs in=%s out=%s stop=%s", used, out_type.__name__, effort,
+             secs, resp.usage.input_tokens, resp.usage.output_tokens, resp.stop_reason)
+    p_in, p_out = PRICES.get(used, (0.0, 0.0))
+    _usage.last = {
+        "model": used, "seconds": round(secs, 1),
+        "input_tokens": resp.usage.input_tokens, "output_tokens": resp.usage.output_tokens,
+        "cost_usd": round((resp.usage.input_tokens * p_in + resp.usage.output_tokens * p_out) / 1e6, 4),
+    }
     if resp.stop_reason == "refusal":
         raise ScriptAIError(422, "AI declined this topic, try another idea")
     if resp.parsed_output is None:
@@ -306,8 +324,17 @@ def _claude(prompt: str, out_type, effort: str = "low", max_tokens: int = 4000):
 # Swapped out in tests.
 CLAUDE: Callable = _claude
 
+# Usage of the last Claude call on this thread (FastAPI runs sync routes in a
+# thread pool, one request per thread at a time).
+_usage = threading.local()
+
+
+def _ai() -> dict | None:
+    return getattr(_usage, "last", None)
+
 
 def _call(prompt: str, out_type, **kw):
+    _usage.last = None
     try:
         return CLAUDE(prompt, out_type, **kw)
     except ScriptAIError as exc:
@@ -474,6 +501,7 @@ def script_source(body: SourceBody, uid: str = Depends(verify_id_token)) -> dict
         f"- original_emotion: the feeling it most likely gave viewers, one of: {emotions}.\n"
         "- pattern: one sentence on why it worked (its angle or format), without quoting it.",
         SourceOut,
+        model=body.model,
     )
     return {
         "video": {k: v[k] for k in ("video_id", "platform", "handle", "caption", "views", "duration", "thumbnail")},
@@ -481,6 +509,7 @@ def script_source(body: SourceBody, uid: str = Depends(verify_id_token)) -> dict
         "topic": out.topic,
         "original_emotion": out.original_emotion,
         "pattern": out.pattern,
+        "ai": _ai(),
     }
 
 
@@ -513,6 +542,7 @@ def script_hooks(body: HooksBody, uid: str = Depends(verify_id_token)) -> dict:
         f"Also pick the structure that fits this video best:\n{structures}\n"
         "and give the reason in under 10 words.",
         HooksOut,
+        model=body.model,
     )
     hooks = [{"type": h.type, "line": h.line.strip()} for h in out.hooks if h.line.strip()][:3]
     if len(hooks) < 3:
@@ -521,6 +551,7 @@ def script_hooks(body: HooksBody, uid: str = Depends(verify_id_token)) -> dict:
         "hooks": hooks,
         "recommended_structure": out.recommended_structure,
         "structure_reason": out.structure_reason,
+        "ai": _ai(),
     }
 
 
@@ -554,13 +585,14 @@ def script_build(body: BuildBody, uid: str = Depends(verify_id_token)) -> dict:
         "draft against the retention killers and fix any you find.",
         BuildOut,
         effort="medium",
+        model=body.model,
     )
     texts = [t.strip() for t in out.beats]
     if len(texts) != 5 or not all(texts[1:]):
         raise HTTPException(status_code=502, detail="AI returned a broken script, try again")
     texts[0] = body.hook.line.strip()
     beats = [{"label": labels[i], "text": texts[i]} for i in range(5)]
-    return _script_result(beats, ctx, body.length_sec)
+    return {**_script_result(beats, ctx, body.length_sec), "ai": _ai()}
 
 
 def _script_result(beats: list[dict], ctx: dict, length_sec: int) -> dict:
@@ -596,6 +628,7 @@ def script_beat(body: BeatBody, uid: str = Depends(verify_id_token)) -> dict:
         f"Make it clearly different from the current version, about {per_beat} words, "
         "and make it flow from the beat before and into the beat after. Return only its new text.",
         BeatOut,
+        model=body.model,
     )
     text = out.text.strip()
     if not text:
@@ -604,6 +637,7 @@ def script_beat(body: BeatBody, uid: str = Depends(verify_id_token)) -> dict:
     beats[i]["text"] = text
     result = _script_result(beats, ctx, body.length_sec)
     result["text"] = text
+    result["ai"] = _ai()
     return result
 
 
@@ -622,8 +656,9 @@ def script_hook_check(body: HookCheckBody, uid: str = Depends(verify_id_token)) 
         "idea but grabs attention (max 15 words). If not slow, warning is empty and fixed_line is the "
         "line unchanged.",
         HookCheckOut,
+        model=body.model,
     )
-    return {"slow": out.slow, "warning": out.warning.strip(), "fixed_line": out.fixed_line.strip()}
+    return {"slow": out.slow, "warning": out.warning.strip(), "fixed_line": out.fixed_line.strip(), "ai": _ai()}
 
 
 # ── Saved scripts (Postgres `scripts`, migration 0036) ───────────────────────
