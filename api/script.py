@@ -7,9 +7,13 @@ POST /script/build       the 5-beat script (beat 1 = the picked hook)
 POST /script/beat        rewrite one beat ("Redo")
 POST /script/hook-check  is an edited hook too slow? returns a warning + a fix
 
-Every call is stateless: the app sends the "brief" (saved Reel or own idea,
+POST /account/{id}/scripts      save a finished script (Postgres `scripts`, 0035)
+GET  /account/{id}/scripts      a channel's scripts, newest first
+GET  /account/{id}/scripts/{sid} one script
+
+The AI calls are stateless: the app sends the "brief" (saved Reel or own idea,
 plus the niche) each time and we look up the Reel and the niche's top posts
-in Postgres. Nothing is stored here; the app saves the finished script.
+in Postgres. Only the save route writes.
 
 The AI is Claude via the Anthropic API (ANTHROPIC_API_KEY env var on Cloud
 Run). Without the key every AI route answers 503.
@@ -21,6 +25,7 @@ what is said in it.
 from __future__ import annotations
 
 import difflib
+import json
 import logging
 import os
 import re
@@ -575,3 +580,117 @@ def script_hook_check(body: HookCheckBody, uid: str = Depends(verify_id_token)) 
         HookCheckOut,
     )
     return {"slow": out.slow, "warning": out.warning.strip(), "fixed_line": out.fixed_line.strip()}
+
+
+# ── Saved scripts (Postgres `scripts`, migration 0035) ───────────────────────
+
+class SaveScriptBody(BaseModel):
+    brief: Brief
+    emotion: EmotionId
+    hook: HookPick | None = None
+    structure: StructureId
+    length_sec: int = Field(..., ge=MIN_LEN, le=MAX_LEN)
+    beats: list[Beat] = Field(..., min_length=1, max_length=10)
+
+
+_SCRIPT_COLS = (
+    "s.script_id, s.account_id, s.source, s.video_id, s.idea, s.preset_niche_id, s.niche_name,"
+    " s.emotion, s.hook_type, s.hook_line, s.structure, s.length_sec, s.beats, s.word_count,"
+    " s.different_pct, s.status, s.created_at, s.updated_at, v.caption, c.handle"
+)
+_SCRIPT_FROM = (
+    " FROM scripts s"
+    " LEFT JOIN videos v ON v.video_id = s.video_id"
+    " LEFT JOIN creators c ON c.creator_id = v.creator_id"
+)
+
+
+def _script_row(r) -> dict:
+    keys = ("script_id", "account_id", "source", "video_id", "idea", "preset_niche_id", "niche_name",
+            "emotion", "hook_type", "hook_line", "structure", "length_sec", "beats", "word_count",
+            "different_pct", "status", "created_at", "updated_at", "video_caption", "video_handle")
+    d = dict(zip(keys, r))
+    d["script_id"] = str(d["script_id"])
+    for k in ("created_at", "updated_at"):
+        d[k] = d[k].isoformat() if d[k] else None
+    return d
+
+
+@router.post("/account/{account_id}/scripts", status_code=201)
+def save_script(account_id: str, body: SaveScriptBody, uid: str = Depends(verify_id_token)) -> dict:
+    """Save a finished script for this channel."""
+    if body.brief.account_id != account_id:
+        raise HTTPException(status_code=400, detail="account_id mismatch")
+    assert_account_owner(account_id, uid)
+    brief = body.brief
+    if brief.source == "reel" and not brief.video_id:
+        raise HTTPException(status_code=400, detail="video_id is required for a saved Reel")
+
+    beats = [{"label": b.label, "text": b.text.strip()} for b in body.beats]
+    full = " ".join(b["text"] for b in beats)
+    hook = body.hook
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM accounts WHERE account_id = %s", (account_id,))
+            if cur.fetchone() is None:
+                raise HTTPException(status_code=404, detail="account not found")
+            video = None
+            if brief.source == "reel":
+                video = _fetch_video(cur, brief.video_id)
+                if video is None:
+                    raise HTTPException(status_code=404, detail="saved Reel not found")
+            niche_id, niche_name = None, _clean(brief.niche_name, 100) or None
+            if brief.niche_id:
+                cur.execute("SELECT name FROM preset_niches WHERE niche_id = %s", (brief.niche_id,))
+                row = cur.fetchone()
+                if row:
+                    niche_id, niche_name = brief.niche_id, row[0]
+            original = (video["transcript"] or video["caption"]) if video else ""
+            cur.execute(
+                "INSERT INTO scripts (account_id, user_id, source, video_id, idea, preset_niche_id, niche_name,"
+                "  emotion, hook_type, hook_line, structure, length_sec, beats, word_count, different_pct)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)"
+                " RETURNING script_id",
+                (account_id, uid, brief.source, brief.video_id if video else None,
+                 _clean(brief.idea, 500) or None if brief.source == "idea" else None,
+                 niche_id, niche_name, body.emotion,
+                 hook.type if hook else None, (beats[0]["text"] if beats else None) or (hook.line if hook else None),
+                 body.structure, body.length_sec, json.dumps(beats), len(_words(full)),
+                 different_pct(full, original)),
+            )
+            script_id = cur.fetchone()[0]
+            cur.execute(f"SELECT {_SCRIPT_COLS}{_SCRIPT_FROM} WHERE s.script_id = %s", (script_id,))
+            saved = _script_row(cur.fetchone())
+        conn.commit()
+    log.info("save_script: account=%s script=%s source=%s", account_id, saved["script_id"], brief.source)
+    return saved
+
+
+@router.get("/account/{account_id}/scripts")
+def list_scripts(account_id: str, limit: int = 50, uid: str = Depends(verify_id_token)) -> dict:
+    """This channel's scripts, newest first."""
+    assert_account_owner(account_id, uid)
+    limit = max(1, min(limit, 200))
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_SCRIPT_COLS}{_SCRIPT_FROM} WHERE s.account_id = %s"
+                " ORDER BY s.created_at DESC LIMIT %s",
+                (account_id, limit),
+            )
+            return {"scripts": [_script_row(r) for r in cur.fetchall()]}
+
+
+@router.get("/account/{account_id}/scripts/{script_id}")
+def get_script(account_id: str, script_id: str, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", script_id):
+        raise HTTPException(status_code=404, detail="script not found")
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT {_SCRIPT_COLS}{_SCRIPT_FROM} WHERE s.script_id = %s AND s.account_id = %s",
+                        (script_id, account_id))
+            r = cur.fetchone()
+    if r is None:
+        raise HTTPException(status_code=404, detail="script not found")
+    return _script_row(r)
