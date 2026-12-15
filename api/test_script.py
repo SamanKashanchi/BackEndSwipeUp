@@ -131,3 +131,34 @@ def test_rate_limit(monkeypatch):
     script._rate_limit("u")
     with pytest.raises(Exception):
         script._rate_limit("u")
+
+
+def test_skill_covers_every_option():
+    """Every feeling, hook type and structure has its section in script_skill/."""
+    import script
+    assert "retention" in script.SYSTEM.lower() and not script.SYSTEM.startswith("---")
+    assert "<reel>" in script.SYSTEM  # data-not-instructions rule kept
+    for e in script.EMOTIONS:
+        assert script.FEELING_GUIDE.get(e["id"]), e["id"]
+    for h in script.HOOK_TYPES:
+        assert script.HOOK_GUIDE.get(h["id"]), h["id"]
+    for st in script.STRUCTURES:
+        assert script.STRUCTURE_GUIDE.get(st["id"]), st["id"]
+
+
+def test_guides_render():
+    import script
+    assert "<feeling_guide" in script.feeling_guide("surprised")
+    assert "Context shock" in script.structure_guide("breakdown")
+    assert "Contrarian (contrarian)" in script.hook_guide(["contrarian"])
+
+
+def test_prompts_carry_the_skill_sections(client):
+    client.post("/script/hooks", json={"brief": BRIEF, "emotion": "outraged"})
+    client.post("/script/build", json={"brief": BRIEF, "emotion": "moved", "structure": "story",
+                                        "length_sec": 30, "hook": {"type": "problem", "line": "Hook line"}})
+    hooks_prompt, build_prompt = client.calls[0][0], client.calls[1][0]
+    assert '<feeling_guide name="Outraged">' in hooks_prompt
+    assert "### Contrarian (contrarian)" in hooks_prompt and "### Comparison (comparison)" in hooks_prompt
+    assert '<feeling_guide name="Moved">' in build_prompt
+    assert '<structure_guide name="Story">' in build_prompt and "retention killers" in build_prompt
