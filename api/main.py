@@ -7,6 +7,8 @@ Endpoints:
   GET    /search                — text/topic semantic search (see search.py)
   POST   /swipe                 — record a swipe interaction
   POST   /view                  — record a view (no swipe yet)
+  GET    /niches                — preset niches + creators (see preset_niches.py)
+  GET/PUT /account/{id}/preset-niches — a channel's picked preset niches
 
 The feed engine (GET /feed) lives in feed.py — newest unseen videos from
 the account's tracked creators (account_creators), with a per-creator
@@ -39,6 +41,7 @@ from feed import router as feed_router
 from search import router as search_router
 from notifications import router as notifications_router
 from keywords import router as keywords_router
+from preset_niches import router as preset_niches_router
 import refresh_trigger
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -134,6 +137,7 @@ app.include_router(search_router)
 # Web Push: device subscriptions, settings, and the cron-driven sender.
 app.include_router(notifications_router)
 app.include_router(keywords_router)
+app.include_router(preset_niches_router)
 
 
 @app.get("/health")

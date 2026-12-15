@@ -135,3 +135,21 @@ def test_breakout_shaped_into_response():
     assert out["source"] == "keyword"
     assert out["matched_keyword"] == "ai art"
     assert feed._shape_response_video(_cand("v2", "a"))["breakout"] is None
+
+
+def test_source_prefers_own_creator_then_niche_then_keyword():
+    assert feed.source_for(True, "Psychology", "ai") == "creator"
+    assert feed.source_for(False, "Psychology", "ai") == "niche"
+    assert feed.source_for(False, None, "ai") == "keyword"
+
+
+def test_niche_name_shaped_into_response(patch_db):
+    c = _cand("v1", "instagram_psykeeu")
+    c["score"] = 1.0
+    c["source"] = "niche"
+    c["niche_name"] = "Psychology"
+    patch_db([c])
+    out = feed.build_batch("acc", {}, [], 5)
+    video = out["batch"][0]["video"]
+    assert video["source"] == "niche"
+    assert video["niche_name"] == "Psychology"
