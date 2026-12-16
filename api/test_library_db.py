@@ -87,7 +87,8 @@ def test_project_create_update_list_delete(client):
     drafts = client.get("/account/acc1/projects").json()["projects"]
     assert [d["project_id"] for d in drafts] == [pid]
     assert client.get("/account/acc1/projects?tab=exported").json()["projects"] == []
-    assert client.get("/account/acc1/saved").json()["saved"][0]["projects"] == 1
+    row = client.get("/account/acc1/saved").json()["saved"][0]
+    assert row["projects"] == 1 and row["exported"] == 0
 
     # Another channel can't touch it; a wrong Reel doesn't match it.
     assert client.put("/account/acc2/projects/script", json={**body, "project_id": pid}).status_code == 404
