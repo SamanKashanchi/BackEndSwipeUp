@@ -19,5 +19,7 @@ ENV PORT=8080
 #   FIREBASE_PROJECT_ID   defaults to reel-swipe-app
 #   ANTHROPIC_API_KEY     Claude key for /script/* (those routes 503 without it)
 #   SCRIPT_MODEL          defaults to claude-opus-5-5
+#   ELEVENLABS_API_KEY    ElevenLabs key for Studio voiceover (voice.py; 503 without it)
+#   VOICE_MODEL           defaults to eleven_multilingual_v2
 
 CMD exec uvicorn main:app --host 0.0.0.0 --port ${PORT}
