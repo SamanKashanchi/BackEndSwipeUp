@@ -3,7 +3,8 @@
 Library tabs: Saved · Drafts · Exported.
 
 Saved (table saved_videos): the Reels a channel saved in Swipe.
-GET    /account/{id}/saved                 saved Reels, newest first
+GET    /account/{id}/saved                 saved Reels, newest first, with how many
+                                           projects (drafts) and exports came from each
 POST   /account/{id}/saved                 save one Reel {video_id}; idempotent
 POST   /account/{id}/saved/import          one-time import of old Firestore saves
 DELETE /account/{id}/saved/{video_id}      remove from Saved (its drafts stay)
@@ -59,7 +60,9 @@ _SAVED_SQL = (
     "SELECT sv.video_id, sv.saved_at, v.platform, c.handle, c.creator_name, v.public_url,"
     "       v.display_url, v.caption, v.video_duration, v.views, v.hashtags,"
     "       (SELECT count(*) FROM projects p WHERE p.account_id = sv.account_id"
-    "          AND p.video_id = sv.video_id) AS projects"
+    "          AND p.video_id = sv.video_id) AS projects,"
+    "       (SELECT count(*) FROM projects p WHERE p.account_id = sv.account_id"
+    "          AND p.video_id = sv.video_id AND p.status = 'exported') AS exported"
     "  FROM saved_videos sv"
     "  JOIN videos v ON v.video_id = sv.video_id"
     "  LEFT JOIN creators c ON c.creator_id = v.creator_id"
@@ -71,7 +74,7 @@ def _saved_row(r) -> dict:
         "video_id": r[0], "saved_at": _iso(r[1]), "platform": r[2], "handle": r[3],
         "creator_name": r[4], "url": r[5], "thumbnail": r[6], "caption": r[7] or "",
         "duration": float(r[8]) if r[8] is not None else None, "views": int(r[9] or 0),
-        "hashtags": list(r[10] or []), "projects": int(r[11] or 0),
+        "hashtags": list(r[10] or []), "projects": int(r[11] or 0), "exported": int(r[12] or 0),
     }
 
 
