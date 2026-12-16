@@ -35,9 +35,8 @@ def env(monkeypatch):
         monkeypatch.setattr(mod, "get_pool", lambda: pool)
         monkeypatch.setattr(mod, "assert_account_owner", lambda a, u: None)
     monkeypatch.setattr(voice, "TTS", tts)
-    monkeypatch.setattr(voice, "PREVIEW", lambda pvid: f"https://preview/{pvid}.mp3")
     monkeypatch.setattr(voice, "PUT", lambda p, d: store.__setitem__(p, d))
-    monkeypatch.setattr(voice, "GET", lambda p: store[p])
+    monkeypatch.setattr(voice, "GET", lambda p: store[p])  # KeyError = missing, like GCS NotFound
     monkeypatch.setattr(voice, "DELETE", lambda p: store.pop(p, None))
     app = FastAPI()
     app.include_router(library.router)
@@ -63,7 +62,7 @@ def test_options_hide_presets_without_provider_voice(env):
     c, *_ = env
     out = c.get("/voice/options").json()
     assert [v["voice_id"] for v in out["voices"]] == ["calm_narrator", "energetic_host"]
-    assert out["voices"][0]["preview_url"] == "https://preview/el_calm_narrator.mp3"
+    assert out["voices"][0]["preview"] == "/voice/preview/calm_narrator.mp3"
     assert out["suggest_by_emotion"]["amused"] == "energetic_host"
 
 
@@ -125,3 +124,13 @@ def test_missing_key_is_503(env, monkeypatch):
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
     r = c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": "calm_narrator", "speed": 1.0})
     assert r.status_code == 503
+
+
+def test_preview_made_once_then_served_from_storage(env):
+    c, pid, store, calls = env
+    a = c.get("/voice/preview/calm_narrator.mp3")
+    b = c.get("/voice/preview/calm_narrator.mp3")
+    assert a.status_code == b.status_code == 200 and a.content == b.content
+    assert len(calls) == 1 and calls[0]["text"] == voice.PREVIEW_LINE
+    assert "voice-previews/elevenlabs-el_calm_narrator.mp3" in store
+    assert c.get("/voice/preview/soft_whisper.mp3").status_code == 400  # no provider voice
