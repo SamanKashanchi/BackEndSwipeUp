@@ -9,8 +9,9 @@ The voices in the app are OUR presets (table voice_presets: "Calm Narrator"
 behind a preset is one UPDATE, no deploy. Switching provider later = one more
 function next to _elevenlabs_tts.
 
-GET  /voice/options                                  presets (+ preview audio), speed range,
+GET  /voice/options                                  presets, speed range,
                                                      suggested preset per script feeling
+GET  /voice/preview/{voice_id}.mp3                   the voice reading PREVIEW_LINE (made once)
 GET  /account/{id}/voice                             the channel's saved voice + speed
 PUT  /account/{id}/voice                             save it {voice_id, speed}
 GET  /account/{id}/projects/{pid}/voiceover          lines: ready / stale / missing
@@ -125,30 +126,10 @@ def _elevenlabs_tts(provider_voice_id: str, text: str, speed: float,
             "alignment": align or None}
 
 
-_previews: dict[str, tuple[float, str | None]] = {}
-_previews_lock = threading.Lock()
-
-
-def _preview_url(provider_voice_id: str) -> str | None:
-    """ElevenLabs' own sample of a voice (free). Cached 12 h per process."""
-    now = time.time()
-    with _previews_lock:
-        hit = _previews.get(provider_voice_id)
-        if hit and now - hit[0] < 12 * 3600:
-            return hit[1]
-    url = None
-    try:
-        r = httpx.get(f"{ELEVEN}/v1/voices/{provider_voice_id}", headers={"xi-api-key": _key()}, timeout=10)
-        if r.status_code == 200:
-            url = r.json().get("preview_url")
-        else:
-            log.warning("elevenlabs voice %s lookup %s", provider_voice_id, r.status_code)
-    except (httpx.HTTPError, VoiceError) as exc:
-        log.warning("elevenlabs voice %s lookup failed: %s", provider_voice_id, exc)
-        return None  # not cached: try again next time
-    with _previews_lock:
-        _previews[provider_voice_id] = (now, url)
-    return url
+# Every voice reads the SAME line in "Choose a voice", so users compare like
+# for like. Made once per provider voice (~60 chars), kept in storage.
+PREVIEW_LINE = "Why does one late text ruin your whole night? Here's what your brain is really doing."
+_preview_lock = threading.Lock()
 
 
 # ── Storage (Cloud Storage, private; streamed by this API) ───────────────────
@@ -181,7 +162,6 @@ def _gcs_delete(path: str) -> None:
 
 # Swapped out in tests.
 TTS: Callable = _elevenlabs_tts
-PREVIEW: Callable = _preview_url
 PUT: Callable = _gcs_put
 GET: Callable = _gcs_get
 DELETE: Callable = _gcs_delete
@@ -297,7 +277,7 @@ def voice_options(uid: str = Depends(verify_id_token)) -> dict:
     voices = []
     for p in presets:
         voices.append({k: p[k] for k in ("voice_id", "name", "description", "gender", "groups")}
-                      | {"preview_url": PREVIEW(p["provider_voice_id"])})
+                      | {"preview": f"/voice/preview/{p['voice_id']}.mp3"})
     return {
         "voices": voices,
         "groups": [{"id": "calm", "name": "Calm"}, {"id": "energetic", "name": "Energetic"},
@@ -460,3 +440,40 @@ def voiceover_audio(account_id: str, project_id: str, beat_index: int,
         log.error("voiceover audio %s: %s", r[0], exc)
         raise HTTPException(status_code=502, detail="could not load the voiceover")
     return Response(content=data, media_type="audio/mpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@router.get("/voice/preview/{voice_id}.mp3")
+def voice_preview(voice_id: str, uid: str = Depends(verify_id_token)) -> Response:
+    """The same sample line in this voice. Generated on first request, then stored."""
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            preset = _preset(cur, voice_id)
+    path = f"voice-previews/{preset['provider']}-{preset['provider_voice_id']}.mp3"
+    headers = {"Cache-Control": "private, max-age=86400"}
+    try:
+        return Response(content=GET(path), media_type="audio/mpeg", headers=headers)
+    except Exception:
+        pass  # not made yet
+    with _preview_lock:  # one generation at a time per instance
+        try:
+            return Response(content=GET(path), media_type="audio/mpeg", headers=headers)
+        except Exception:
+            pass
+        try:
+            res = TTS(preset["provider_voice_id"], PREVIEW_LINE, 1.0)
+        except VoiceError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail)
+        try:
+            PUT(path, res["audio"])
+        except Exception as exc:
+            log.error("voice preview %s: storage upload failed: %s", voice_id, exc)
+            raise HTTPException(status_code=502, detail="could not store the voiceover")
+        with get_pool().connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO voice_generations (user_id, account_id, voice_id, model, chars)"
+                " VALUES (%s, %s, %s, %s, %s)",
+                (uid, "_preview", voice_id, MODEL, len(PREVIEW_LINE)),
+            )
+            conn.commit()
+    log.info("voice preview %s made", voice_id)
+    return Response(content=res["audio"], media_type="audio/mpeg", headers=headers)
