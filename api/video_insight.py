@@ -116,3 +116,37 @@ def video_insight(account_id: str, video_id: str, summary: bool = True,
         script._rate_limit(uid)
         out["summary"] = _summary(vid, transcript, caption or "")
     return out
+
+
+class BreakoutBody(BaseModel):
+    video_ids: list[str]
+
+
+_BATCH_SQL = (
+    "SELECT v.video_id, v.views,"
+    "       (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY o.views)"
+    "          FROM videos o WHERE o.creator_id = v.creator_id AND o.views > 0),"
+    "       (SELECT count(*) FROM videos o WHERE o.creator_id = v.creator_id AND o.views > 0)"
+    "  FROM videos v WHERE v.video_id = ANY(%s)"
+)
+
+
+@router.post("/account/{account_id}/videos/breakout")
+def videos_breakout(account_id: str, body: BreakoutBody,
+                    uid: str = Depends(verify_id_token)) -> dict:
+    """Library grid flags: {video_id: ratio} vs the creator's usual views.
+    Videos without enough of the creator's posts are left out. No AI."""
+    assert_account_owner(account_id, uid)
+    ids = [i for i in dict.fromkeys(body.video_ids) if i][:200]
+    if not ids:
+        return {"breakout": {}}
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(_BATCH_SQL, (ids,))
+            rows = cur.fetchall()
+    out = {}
+    for vid, views, med, n in rows:
+        ratio, _ = breakout_for(int(views or 0), med, int(n or 0), None, None)
+        if ratio is not None:
+            out[vid] = round(ratio, 1)
+    return {"breakout": out}
