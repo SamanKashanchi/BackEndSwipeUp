@@ -1,0 +1,462 @@
+"""Studio → Voiceover (SwipeUp Animation, step 2 of 6). Migration 0039.
+
+The script's beats are voiced ONE LINE PER BEAT, so a Redo on one line only
+pays for that line. Audio comes from ElevenLabs (text-to-speech with
+timestamps), is stored in Cloud Storage and streamed back through this API.
+
+The voices in the app are OUR presets (table voice_presets: "Calm Narrator"
+…), each mapped to a provider voice id. Changing which ElevenLabs voice sits
+behind a preset is one UPDATE, no deploy. Switching provider later = one more
+function next to _elevenlabs_tts.
+
+GET  /voice/options                                  presets (+ preview audio), speed range,
+                                                     suggested preset per script feeling
+GET  /account/{id}/voice                             the channel's saved voice + speed
+PUT  /account/{id}/voice                             save it {voice_id, speed}
+GET  /account/{id}/projects/{pid}/voiceover          lines: ready / stale / missing
+POST /account/{id}/projects/{pid}/voiceover          generate {voice_id, speed, beats?}
+GET  /account/{id}/projects/{pid}/voiceover/{n}.mp3  one line's audio
+
+Costs are capped per user per day (VOICE_DAILY_CHARS, counted in
+voice_generations) and per hour (VOICE_LINES_PER_HOUR).
+
+Env: ELEVENLABS_API_KEY (routes that generate return 503 without it),
+VOICE_MODEL (default eleven_multilingual_v2), VOICE_BUCKET (default
+reel-swipe-app.firebasestorage.app).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from typing import Callable
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
+
+from auth import assert_account_owner, verify_id_token
+from db import get_pool
+
+log = logging.getLogger("swipeup.voice")
+router = APIRouter()
+
+MODEL = os.getenv("VOICE_MODEL", "eleven_multilingual_v2")
+BUCKET = os.getenv("VOICE_BUCKET", "reel-swipe-app.firebasestorage.app")
+DAILY_CHARS = int(os.getenv("VOICE_DAILY_CHARS", "20000"))      # ~20 min of audio
+LINES_PER_HOUR = int(os.getenv("VOICE_LINES_PER_HOUR", "120"))
+SPEED_MIN, SPEED_MAX = 0.7, 1.2                                 # ElevenLabs voice_settings.speed
+MAX_LINE_CHARS = 1500
+ELEVEN = "https://api.elevenlabs.io"
+
+# Which preset fits the script's feeling (script.EMOTIONS ids).
+SUGGEST_BY_EMOTION = {
+    "surprised": "bright_explainer",
+    "moved": "calm_narrator",
+    "inspired": "deep_storyteller",
+    "amused": "energetic_host",
+    "excited": "energetic_host",
+    "outraged": "deep_storyteller",
+}
+DEFAULT_VOICE = "calm_narrator"
+
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+class VoiceError(Exception):
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+# ── ElevenLabs ───────────────────────────────────────────────────────────────
+
+def _key() -> str:
+    key = os.getenv("ELEVENLABS_API_KEY", "").strip()
+    if not key:
+        raise VoiceError(503, "voiceover is not configured yet (ELEVENLABS_API_KEY missing)")
+    return key
+
+
+def _elevenlabs_tts(provider_voice_id: str, text: str, speed: float,
+                    previous_text: str = "", next_text: str = "") -> dict:
+    """One line → {audio: bytes, duration: float, alignment: dict}."""
+    body = {
+        "text": text,
+        "model_id": MODEL,
+        "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "speed": speed},
+    }
+    # Keeps the tone flowing across separately generated lines (not on v3).
+    if not MODEL.startswith("eleven_v3"):
+        if previous_text:
+            body["previous_text"] = previous_text
+        if next_text:
+            body["next_text"] = next_text
+    t0 = time.monotonic()
+    try:
+        r = httpx.post(
+            f"{ELEVEN}/v1/text-to-speech/{provider_voice_id}/with-timestamps",
+            params={"output_format": "mp3_44100_128"},
+            headers={"xi-api-key": _key()},
+            json=body, timeout=60,
+        )
+    except httpx.HTTPError as exc:
+        log.warning("elevenlabs connection error: %s", exc)
+        raise VoiceError(502, "voice service unreachable, try again")
+    if r.status_code == 429:
+        raise VoiceError(429, "voice service is busy, try again in a minute")
+    if r.status_code in (401, 403):
+        log.error("elevenlabs auth error %s: %s", r.status_code, r.text[:300])
+        raise VoiceError(503, "voice service key rejected")
+    if r.status_code >= 400:
+        log.warning("elevenlabs %s: %s", r.status_code, r.text[:300])
+        raise VoiceError(502, "voice generation failed")
+    data = r.json()
+    align = data.get("alignment") or {}
+    ends = align.get("character_end_times_seconds") or []
+    log.info("elevenlabs %s %s chars=%d %.1fs", MODEL, provider_voice_id, len(text), time.monotonic() - t0)
+    return {"audio": base64.b64decode(data["audio_base64"]), "duration": float(ends[-1]) if ends else None,
+            "alignment": align or None}
+
+
+_previews: dict[str, tuple[float, str | None]] = {}
+_previews_lock = threading.Lock()
+
+
+def _preview_url(provider_voice_id: str) -> str | None:
+    """ElevenLabs' own sample of a voice (free). Cached 12 h per process."""
+    now = time.time()
+    with _previews_lock:
+        hit = _previews.get(provider_voice_id)
+        if hit and now - hit[0] < 12 * 3600:
+            return hit[1]
+    url = None
+    try:
+        r = httpx.get(f"{ELEVEN}/v1/voices/{provider_voice_id}", headers={"xi-api-key": _key()}, timeout=10)
+        if r.status_code == 200:
+            url = r.json().get("preview_url")
+        else:
+            log.warning("elevenlabs voice %s lookup %s", provider_voice_id, r.status_code)
+    except (httpx.HTTPError, VoiceError) as exc:
+        log.warning("elevenlabs voice %s lookup failed: %s", provider_voice_id, exc)
+        return None  # not cached: try again next time
+    with _previews_lock:
+        _previews[provider_voice_id] = (now, url)
+    return url
+
+
+# ── Storage (Cloud Storage, private; streamed by this API) ───────────────────
+
+_bucket = None
+
+
+def _gcs_bucket():
+    global _bucket
+    if _bucket is None:
+        from google.cloud import storage
+        _bucket = storage.Client().bucket(BUCKET)
+    return _bucket
+
+
+def _gcs_put(path: str, data: bytes) -> None:
+    _gcs_bucket().blob(path).upload_from_string(data, content_type="audio/mpeg")
+
+
+def _gcs_get(path: str) -> bytes:
+    return _gcs_bucket().blob(path).download_as_bytes()
+
+
+def _gcs_delete(path: str) -> None:
+    try:
+        _gcs_bucket().blob(path).delete()
+    except Exception as exc:  # best effort: an orphan file costs nothing much
+        log.info("voice: could not delete %s: %s", path, exc)
+
+
+# Swapped out in tests.
+TTS: Callable = _elevenlabs_tts
+PREVIEW: Callable = _preview_url
+PUT: Callable = _gcs_put
+GET: Callable = _gcs_get
+DELETE: Callable = _gcs_delete
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+def _check_pid(project_id: str) -> None:
+    if not _UUID.fullmatch(project_id or ""):
+        raise HTTPException(status_code=404, detail="project not found")
+
+
+def _presets(cur, only_ready: bool = True) -> list[dict]:
+    cur.execute(
+        "SELECT voice_id, name, description, gender, groups, provider, provider_voice_id"
+        "  FROM voice_presets WHERE active ORDER BY sort, voice_id"
+    )
+    out = [{"voice_id": r[0], "name": r[1], "description": r[2], "gender": r[3], "groups": list(r[4] or []),
+            "provider": r[5], "provider_voice_id": r[6]} for r in cur.fetchall()]
+    return [p for p in out if p["provider_voice_id"]] if only_ready else out
+
+
+def _preset(cur, voice_id: str) -> dict:
+    for p in _presets(cur):
+        if p["voice_id"] == voice_id:
+            return p
+    raise HTTPException(status_code=400, detail="unknown voice")
+
+
+def _speed(v: float) -> float:
+    return round(min(SPEED_MAX, max(SPEED_MIN, float(v))), 2)
+
+
+def _load_project(cur, account_id: str, project_id: str) -> tuple[str, list[dict], str | None]:
+    """→ (status, beats, emotion). 404 if the project or its script is missing."""
+    cur.execute(
+        "SELECT p.status, s.beats, s.emotion FROM projects p LEFT JOIN scripts s ON s.project_id = p.project_id"
+        " WHERE p.project_id = %s AND p.account_id = %s",
+        (project_id, account_id),
+    )
+    r = cur.fetchone()
+    if r is None:
+        raise HTTPException(status_code=404, detail="project not found")
+    if not r[1]:
+        raise HTTPException(status_code=409, detail="write the script first")
+    return r[0], [{"label": b.get("label", ""), "text": (b.get("text") or "").strip()} for b in r[1]], r[2]
+
+
+def _lines(cur, project_id: str) -> dict[int, dict]:
+    cur.execute(
+        "SELECT beat_index, text, voice_id, speed, duration_sec, created_at, storage_path"
+        "  FROM voiceover_lines WHERE project_id = %s",
+        (project_id,),
+    )
+    return {r[0]: {"text": r[1], "voice_id": r[2], "speed": float(r[3]), "duration": r[4],
+                   "created_at": r[5], "storage_path": r[6]} for r in cur.fetchall()}
+
+
+def _saved_voice(cur, account_id: str) -> dict | None:
+    cur.execute("SELECT voice_id, speed FROM account_voices WHERE account_id = %s", (account_id,))
+    r = cur.fetchone()
+    return {"voice_id": r[0], "speed": float(r[1])} if r else None
+
+
+def _voiceover_out(cur, account_id: str, project_id: str) -> dict:
+    status, beats, emotion = _load_project(cur, account_id, project_id)
+    have = _lines(cur, project_id)
+    lines = []
+    for i, b in enumerate(beats):
+        h = have.get(i)
+        lines.append({
+            "beat_index": i, "label": b["label"], "text": b["text"],
+            "ready": h is not None,
+            # the script line changed after this take was made → needs a redo
+            "stale": h is not None and h["text"] != b["text"],
+            "duration": h["duration"] if h else None,
+            "voice_id": h["voice_id"] if h else None,
+            "speed": h["speed"] if h else None,
+            "version": h["created_at"].isoformat() if h else None,
+        })
+    ready = [ln for ln in lines if ln["ready"]]
+    return {
+        "project_id": project_id, "status": status, "emotion": emotion,
+        "lines": lines,
+        "complete": len(ready) == len(lines) and not any(ln["stale"] for ln in lines),
+        "duration": round(sum(ln["duration"] or 0 for ln in ready), 1),
+        "saved_voice": _saved_voice(cur, account_id),
+        "suggested_voice": SUGGEST_BY_EMOTION.get(emotion or "", DEFAULT_VOICE),
+    }
+
+
+def _check_caps(cur, uid: str, chars: int) -> None:
+    cur.execute(
+        "SELECT COALESCE(SUM(chars) FILTER (WHERE created_at > NOW() - INTERVAL '1 day'), 0),"
+        "       COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '1 hour')"
+        "  FROM voice_generations WHERE user_id = %s AND created_at > NOW() - INTERVAL '1 day'",
+        (uid,),
+    )
+    used, lines_hour = cur.fetchone()
+    if used + chars > DAILY_CHARS:
+        raise HTTPException(status_code=429, detail="daily voiceover limit reached, try again tomorrow")
+    if lines_hour >= LINES_PER_HOUR:
+        raise HTTPException(status_code=429, detail="too many voiceover takes this hour, try again later")
+
+
+# ── Routes ───────────────────────────────────────────────────────────────────
+
+@router.get("/voice/options")
+def voice_options(uid: str = Depends(verify_id_token)) -> dict:
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            presets = _presets(cur)
+    voices = []
+    for p in presets:
+        voices.append({k: p[k] for k in ("voice_id", "name", "description", "gender", "groups")}
+                      | {"preview_url": PREVIEW(p["provider_voice_id"])})
+    return {
+        "voices": voices,
+        "groups": [{"id": "calm", "name": "Calm"}, {"id": "energetic", "name": "Energetic"},
+                   {"id": "deep", "name": "Deep"}, {"id": "storyteller", "name": "Storyteller"}],
+        "speed": {"min": SPEED_MIN, "max": SPEED_MAX, "default": 1.0},
+        "suggest_by_emotion": SUGGEST_BY_EMOTION,
+        "default_voice": DEFAULT_VOICE,
+        "configured": bool(os.getenv("ELEVENLABS_API_KEY", "").strip()),
+    }
+
+
+@router.get("/account/{account_id}/voice")
+def get_account_voice(account_id: str, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            return {"voice": _saved_voice(cur, account_id)}
+
+
+class VoiceBody(BaseModel):
+    voice_id: str = Field(..., min_length=1, max_length=60)
+    speed: float = Field(1.0, ge=SPEED_MIN, le=SPEED_MAX)
+
+
+@router.put("/account/{account_id}/voice")
+def put_account_voice(account_id: str, body: VoiceBody, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            _preset(cur, body.voice_id)
+            cur.execute(
+                "INSERT INTO account_voices (account_id, voice_id, speed) VALUES (%s, %s, %s)"
+                " ON CONFLICT (account_id) DO UPDATE SET voice_id = EXCLUDED.voice_id,"
+                "  speed = EXCLUDED.speed, updated_at = NOW()",
+                (account_id, body.voice_id, _speed(body.speed)),
+            )
+            out = _saved_voice(cur, account_id)
+        conn.commit()
+    return {"voice": out}
+
+
+@router.get("/account/{account_id}/projects/{project_id}/voiceover")
+def get_voiceover(account_id: str, project_id: str, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    _check_pid(project_id)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            return _voiceover_out(cur, account_id, project_id)
+
+
+class GenerateBody(BaseModel):
+    voice_id: str = Field(..., min_length=1, max_length=60)
+    speed: float = Field(1.0, ge=SPEED_MIN, le=SPEED_MAX)
+    # Which beats to (re)make. Empty = every line that is missing, stale, or
+    # was made with another voice/speed.
+    beats: list[int] = Field(default_factory=list, max_length=10)
+
+
+@router.post("/account/{account_id}/projects/{project_id}/voiceover")
+def generate_voiceover(account_id: str, project_id: str, body: GenerateBody,
+                       uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    _check_pid(project_id)
+    speed = _speed(body.speed)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            preset = _preset(cur, body.voice_id)
+            _, beats, _ = _load_project(cur, account_id, project_id)
+            have = _lines(cur, project_id)
+            if body.beats:
+                todo = sorted({i for i in body.beats if 0 <= i < len(beats)})
+            else:
+                todo = [i for i, b in enumerate(beats)
+                        if i not in have or have[i]["text"] != b["text"]
+                        or have[i]["voice_id"] != body.voice_id or abs(have[i]["speed"] - speed) > 0.001]
+            todo = [i for i in todo if beats[i]["text"]]
+            if any(len(beats[i]["text"]) > MAX_LINE_CHARS for i in todo):
+                raise HTTPException(status_code=400, detail="a script line is too long to voice")
+            _check_caps(cur, uid, sum(len(beats[i]["text"]) for i in todo))
+        conn.commit()
+
+    # No DB connection is held while ElevenLabs works.
+    made = 0
+    for i in todo:
+        text = beats[i]["text"]
+        try:
+            res = TTS(preset["provider_voice_id"], text, speed,
+                      previous_text=beats[i - 1]["text"] if i > 0 else "",
+                      next_text=beats[i + 1]["text"] if i + 1 < len(beats) else "")
+        except VoiceError as exc:
+            if made:  # keep what was made; the app shows which lines are still missing
+                log.warning("voiceover %s: stopped after %d lines: %s", project_id, made, exc.detail)
+                break
+            raise HTTPException(status_code=exc.status, detail=exc.detail)
+        path = f"voiceovers/{account_id}/{project_id}/{i}-{uuid.uuid4().hex[:12]}.mp3"
+        try:
+            PUT(path, res["audio"])
+        except Exception as exc:
+            log.error("voiceover %s: storage upload failed: %s", project_id, exc)
+            raise HTTPException(status_code=502, detail="could not store the voiceover")
+        with get_pool().connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO voice_generations (user_id, account_id, project_id, beat_index, voice_id, model, chars)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (uid, account_id, project_id, i, body.voice_id, MODEL, len(text)),
+            )
+            cur.execute("SELECT storage_path FROM voiceover_lines WHERE project_id = %s AND beat_index = %s",
+                        (project_id, i))
+            old = cur.fetchone()
+            cur.execute(
+                "INSERT INTO voiceover_lines (project_id, beat_index, text, voice_id, speed, model,"
+                "  storage_path, duration_sec, alignment)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)"
+                " ON CONFLICT (project_id, beat_index) DO UPDATE SET text = EXCLUDED.text,"
+                "  voice_id = EXCLUDED.voice_id, speed = EXCLUDED.speed, model = EXCLUDED.model,"
+                "  storage_path = EXCLUDED.storage_path, duration_sec = EXCLUDED.duration_sec,"
+                "  alignment = EXCLUDED.alignment, created_at = NOW()",
+                (project_id, i, text, body.voice_id, speed, MODEL, path, res["duration"],
+                 _json(res["alignment"])),
+            )
+            # The project is now on the Voiceover step.
+            cur.execute(
+                "UPDATE projects SET status = CASE WHEN status = 'script' THEN 'voice' ELSE status END,"
+                "  updated_at = NOW() WHERE project_id = %s",
+                (project_id,),
+            )
+            conn.commit()
+        if old and old[0] != path:
+            DELETE(old[0])
+        made += 1
+
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        out = _voiceover_out(cur, account_id, project_id)
+    log.info("voiceover %s: made %d of %d lines (voice=%s speed=%s)", project_id, made, len(todo), body.voice_id, speed)
+    return out
+
+
+def _json(v) -> str | None:
+    return json.dumps(v) if v is not None else None
+
+
+@router.get("/account/{account_id}/projects/{project_id}/voiceover/{beat_index}.mp3")
+def voiceover_audio(account_id: str, project_id: str, beat_index: int,
+                    uid: str = Depends(verify_id_token)) -> Response:
+    assert_account_owner(account_id, uid)
+    _check_pid(project_id)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT l.storage_path FROM voiceover_lines l JOIN projects p ON p.project_id = l.project_id"
+                " WHERE l.project_id = %s AND p.account_id = %s AND l.beat_index = %s",
+                (project_id, account_id, beat_index),
+            )
+            r = cur.fetchone()
+    if r is None:
+        raise HTTPException(status_code=404, detail="no voiceover for this line yet")
+    try:
+        data = GET(r[0])
+    except Exception as exc:
+        log.error("voiceover audio %s: %s", r[0], exc)
+        raise HTTPException(status_code=502, detail="could not load the voiceover")
+    return Response(content=data, media_type="audio/mpeg", headers={"Cache-Control": "private, max-age=3600"})

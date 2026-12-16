@@ -1,0 +1,127 @@
+"""Voiceover routes (voice.py) against a real Postgres, ElevenLabs + storage faked.
+
+Skipped without LIBRARY_TEST_DSN. Needs accounts acc1/acc2, video v1 and
+migrations 0036, 0038, 0039."""
+import os
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import library
+import voice
+from auth import verify_id_token
+
+DSN = os.getenv("LIBRARY_TEST_DSN")
+pytestmark = pytest.mark.skipif(not DSN, reason="LIBRARY_TEST_DSN not set")
+
+BEATS = [{"label": l, "text": t} for l, t in zip(
+    ["Hook", "Context shock", "How it works", "Why it matters", "Outro"],
+    ["Why does one late text ruin your night?", "It is not you.", "Your brain does this.", "Same alarm.", "Thanks brain."])]
+
+
+@pytest.fixture
+def env(monkeypatch):
+    from psycopg_pool import ConnectionPool
+    pool = ConnectionPool(conninfo=DSN, min_size=1, max_size=3, kwargs={"autocommit": False})
+    pool.wait()
+    store, calls = {}, []
+
+    def tts(pvid, text, speed, previous_text="", next_text=""):
+        calls.append({"pvid": pvid, "text": text, "speed": speed, "prev": previous_text, "next": next_text})
+        return {"audio": b"MP3:" + text.encode(), "duration": len(text) / 15, "alignment": {"characters": list(text)}}
+
+    for mod in (library, voice):
+        monkeypatch.setattr(mod, "get_pool", lambda: pool)
+        monkeypatch.setattr(mod, "assert_account_owner", lambda a, u: None)
+    monkeypatch.setattr(voice, "TTS", tts)
+    monkeypatch.setattr(voice, "PREVIEW", lambda pvid: f"https://preview/{pvid}.mp3")
+    monkeypatch.setattr(voice, "PUT", lambda p, d: store.__setitem__(p, d))
+    monkeypatch.setattr(voice, "GET", lambda p: store[p])
+    monkeypatch.setattr(voice, "DELETE", lambda p: store.pop(p, None))
+    app = FastAPI()
+    app.include_router(library.router)
+    app.include_router(voice.router)
+    app.dependency_overrides[verify_id_token] = lambda: "uid1"
+    with pool.connection() as conn:
+        conn.execute("DELETE FROM projects")
+        conn.execute("DELETE FROM account_voices")
+        conn.execute("DELETE FROM voice_generations")
+        conn.execute("UPDATE voice_presets SET provider_voice_id = NULL")
+        conn.execute("UPDATE voice_presets SET provider_voice_id = 'el_' || voice_id"
+                     " WHERE voice_id IN ('calm_narrator', 'energetic_host')")
+        conn.commit()
+    c = TestClient(app)
+    pid = c.put("/account/acc1/projects/script", json={
+        "video_id": "v1", "emotion": "amused", "structure": "breakdown", "length_sec": 30, "beats": BEATS,
+    }).json()["project_id"]
+    yield c, pid, store, calls
+    pool.close()
+
+
+def test_options_hide_presets_without_provider_voice(env):
+    c, *_ = env
+    out = c.get("/voice/options").json()
+    assert [v["voice_id"] for v in out["voices"]] == ["calm_narrator", "energetic_host"]
+    assert out["voices"][0]["preview_url"] == "https://preview/el_calm_narrator.mp3"
+    assert out["suggest_by_emotion"]["amused"] == "energetic_host"
+
+
+def test_save_channel_voice(env):
+    c, *_ = env
+    assert c.get("/account/acc1/voice").json() == {"voice": None}
+    assert c.put("/account/acc1/voice", json={"voice_id": "soft_whisper", "speed": 1}).status_code == 400
+    assert c.put("/account/acc1/voice", json={"voice_id": "energetic_host", "speed": 1.5}).status_code == 422
+    out = c.put("/account/acc1/voice", json={"voice_id": "energetic_host", "speed": 1.1}).json()
+    assert out == {"voice": {"voice_id": "energetic_host", "speed": 1.1}}
+
+
+def test_generate_all_then_redo_one_line(env):
+    c, pid, store, calls = env
+    before = c.get(f"/account/acc1/projects/{pid}/voiceover").json()
+    assert before["suggested_voice"] == "energetic_host" and not any(l["ready"] for l in before["lines"])
+
+    out = c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": "calm_narrator", "speed": 1.0}).json()
+    assert out["complete"] and out["status"] == "voice" and len(calls) == 5 and len(store) == 5
+    assert calls[1]["prev"] == BEATS[0]["text"] and calls[1]["next"] == BEATS[2]["text"]
+    assert calls[0]["pvid"] == "el_calm_narrator"
+
+    # Nothing changed → nothing is paid for again.
+    c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": "calm_narrator", "speed": 1.0})
+    assert len(calls) == 5
+
+    # Redo one line: only that line, old file removed.
+    c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": "calm_narrator", "speed": 1.0, "beats": [2]})
+    assert len(calls) == 6 and calls[-1]["text"] == BEATS[2]["text"] and len(store) == 5
+
+    audio = c.get(f"/account/acc1/projects/{pid}/voiceover/2.mp3")
+    assert audio.status_code == 200 and audio.content == b"MP3:" + BEATS[2]["text"].encode()
+    assert c.get(f"/account/acc2/projects/{pid}/voiceover/2.mp3").status_code == 404
+
+
+def test_script_edit_marks_line_stale(env):
+    c, pid, store, calls = env
+    c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": "calm_narrator", "speed": 1.0})
+    beats = [dict(b) for b in BEATS]
+    beats[4]["text"] = "Next time: thanks brain, I've got this."
+    c.put("/account/acc1/projects/script", json={"project_id": pid, "video_id": "v1", "emotion": "amused",
+                                                  "structure": "breakdown", "length_sec": 30, "beats": beats})
+    out = c.get(f"/account/acc1/projects/{pid}/voiceover").json()
+    assert [l["stale"] for l in out["lines"]] == [False, False, False, False, True] and not out["complete"]
+    c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": "calm_narrator", "speed": 1.0})
+    assert len(calls) == 6 and calls[-1]["text"] == beats[4]["text"]
+
+
+def test_daily_cap(env, monkeypatch):
+    c, pid, store, calls = env
+    monkeypatch.setattr(voice, "DAILY_CHARS", 50)
+    r = c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": "calm_narrator", "speed": 1.0})
+    assert r.status_code == 429 and calls == []
+
+
+def test_missing_key_is_503(env, monkeypatch):
+    c, pid, *_ = env
+    monkeypatch.setattr(voice, "TTS", voice._elevenlabs_tts)
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    r = c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": "calm_narrator", "speed": 1.0})
+    assert r.status_code == 503
