@@ -31,7 +31,6 @@ FAKE_CTX = {
     "video": {"video_id": "v1", "platform": "instagram", "handle": "recode_mind_",
               "caption": "Why does your mind turn small problems into big worries", "hashtags": ["psychology"],
               "transcript": "", "views": 1000, "likes": 10, "comments": 1, "duration": 57.0, "thumbnail": None},
-    "idea": "", "niche": "Psychology", "examples": ["Caption A (1,000 views)"],
 }
 
 
@@ -64,7 +63,23 @@ def client(monkeypatch):
     return c
 
 
-BRIEF = {"account_id": "acc1", "source": "reel", "video_id": "v1", "niche_id": "psychology"}
+BRIEF = {"account_id": "acc1", "video_id": "v1"}
+
+
+def test_brief_text_has_reel_and_no_niche():
+    text = script._brief_text(FAKE_CTX)
+    assert "@recode_mind_" in text and "remakes this Reel" in text
+    assert "Niche" not in text and "examples" not in text
+
+
+def test_old_brief_fields_are_ignored():
+    b = script.Brief(account_id="acc1", source="reel", video_id="v1", niche_id="psychology", idea=None)
+    assert b.model_dump() == {"account_id": "acc1", "video_id": "v1"}
+
+
+def test_brief_needs_a_reel(client):
+    r = client.post("/script/hooks", json={"brief": {"account_id": "acc1"}, "emotion": "surprised"})
+    assert r.status_code == 422
 
 
 def test_source(client):
