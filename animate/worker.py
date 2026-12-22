@@ -88,7 +88,7 @@ def claim(conn, edits_only: bool = False):
             " model = CASE WHEN parent_id IS NULL THEN %s ELSE %s END"
             " WHERE render_id = (SELECT render_id FROM renders WHERE status = 'queued'" + (" AND parent_id IS NOT NULL" if edits_only else "") + " ORDER BY created_at"
             "                    FOR UPDATE SKIP LOCKED LIMIT 1)"
-            " RETURNING render_id, project_id, account_id, user_id, style_path, parent_id, instruction, at_sec",
+            " RETURNING render_id, project_id, account_id, user_id, style_path, parent_id, instruction, at_sec, kind, changes",
             (MODEL, EDIT_MODEL),
         )
         return cur.fetchone()
@@ -547,6 +547,80 @@ echo "wrote /work/output/final.mp4 ($(ffprobe -v error -show_entries format=dura
 """
 
 
+def restore_inputs(conn, project_id, parent_id) -> None:
+    """A script/voice change failed: the shown video is still the parent, so put its script + voiceover back."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT inputs FROM renders WHERE render_id = %s", (parent_id,))
+            row = cur.fetchone()
+            snap = row[0] if row else None
+            if not snap:
+                return
+            cur.execute("UPDATE scripts SET beats = %s, hook_line = %s, updated_at = NOW() WHERE project_id = %s",
+                        (json.dumps(snap["beats"]), snap.get("hook_line"), project_id))
+            cur.execute("DELETE FROM voiceover_lines WHERE project_id = %s", (project_id,))
+            for ln in snap["lines"]:
+                cur.execute("INSERT INTO voiceover_lines (project_id, beat_index, text, voice_id, speed, model, storage_path, duration_sec, alignment)"
+                            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)",
+                            (project_id, ln["beat_index"], ln["text"], ln["voice_id"], ln["speed"], ln["model"], ln["storage_path"],
+                             ln["duration_sec"], json.dumps(ln["alignment"]) if ln["alignment"] is not None else None))
+    except Exception as exc:
+        log.error("could not restore inputs of %s: %s", parent_id, exc)
+
+
+def previous_words(conn, parent_id) -> list:
+    """Word timings of the voiceover the parent video was made with (from renders.inputs)."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT inputs FROM renders WHERE render_id = %s", (parent_id,))
+        row = cur.fetchone()
+    snap = row[0] if row else None
+    out, offset = [], 0.0
+    for ln in (snap or {}).get("lines", []):
+        al = ln.get("alignment") or {}
+        out += words_from_alignment(al, offset)
+        offset += float(ln.get("duration_sec") or 0)
+    prev = WORK / "input_prev"
+    prev.mkdir(parents=True, exist_ok=True)
+    (prev / "words_display.json").write_text(json.dumps(out))
+    return out
+
+
+def code_files(fresh: dict) -> list[str]:
+    """The video's own code: .py files the render wrote or changed (not the skill's examples)."""
+    out = []
+    for p in list(WORK.glob("*.py")) + list((WORK / "skill").rglob("*.py")):
+        if fresh.get(str(p.relative_to(WORK))) != p.read_bytes():
+            out.append(str(p))
+    return sorted(out)
+
+
+def redo_prompt(skill_dir: Path, info: dict, changes: dict, prev_words: list, files: list[str]) -> str:
+    old = changes.get("old") or {}
+    new_lines = (WORK / "input" / "script.txt").read_text().strip()
+    what = []
+    for i in changes.get("lines") or []:
+        what.append(f'- Line {int(i) + 1} was: "{old.get(str(i), "")}"')
+    if changes.get("voice"):
+        what.append("- The narrator (voice and/or speed) changed: same words for the other lines, new timing everywhere.")
+    return f"""You are the animation editor inside SwipeUp Animation. A finished video was made from a creator's own animation skill. The creator changed its voiceover in Studio, so the video must follow the new voiceover. Then render it again.
+
+What changed:
+{chr(10).join(what)}
+The full new script: {new_lines}
+
+Files:
+- /work/input: the NEW voiceover (voice.wav, {info['duration']} s), words.json / words_display.json (new word timings), script.txt, beats.json. Already prepared.
+- /work/input_prev/words_display.json: the OLD word timings the current code was timed to ({len(prev_words)} words).
+- The video's own code (written for the old voiceover): {", ".join(files) or "find it in /work"}. /work/NOTES.md may say how it renders and mixes. The skill is in {skill_dir} (SKILL.md); read only what you need.
+
+Do this:
+1. Re-time: every time in the code that sits on a word (shot starts in the shot list, cue and sound times, the last-word / follow / duration constants, caption tokens) moves to that word's NEW time. For unchanged lines match words by order and use a small python script to map old -> new times instead of editing by hand.
+2. Changed lines: update the caption text/tokens to the new words, and redraw the shots of those lines so they show what the new words say, in the skill's style. Keep every other shot as it is.
+3. Render the WHOLE video with every CPU core, mix the sound and encode exactly as the video was made before, to /work/output/final.mp4. Check: duration about {info['duration']} s, and one still per changed shot (view_image).
+4. Update /work/NOTES.md. Call done with one plain sentence for the creator.
+Be fast and cheap: aim for about 10 tool calls. If the change can't work (for example the code can't be found), call cannot with a short reason. You have at most {int(EDIT_MAX_MINUTES)} minutes."""
+
+
 def edit_history(conn, parent_id) -> list:
     """(instruction, reply) of the earlier chat edits this one builds on, oldest first."""
     out, cur_id = [], parent_id
@@ -645,7 +719,7 @@ def _main(conn) -> int:
 
 
 def process(conn, job) -> int:
-    rid, project_id, account_id, uid, style_path, parent_id, instruction, at_sec = job
+    rid, project_id, account_id, uid, style_path, parent_id, instruction, at_sec, kind, changes = job
     log.info("render %s project %s account %s%s", rid, project_id, account_id, f" (edit of {parent_id})" if parent_id else "")
     try:
         if WORK.exists():
@@ -655,7 +729,16 @@ def process(conn, job) -> int:
         skill_dir = safe_extract(_bucket().blob(style_path).download_as_bytes(), WORK / "skill")
         set_step(conn, rid, "Preparing the voiceover")
         info = build_inputs(conn, project_id, WORK / "input")
-        if parent_id:
+        if parent_id and kind == "redo":
+            set_step(conn, rid, "Opening your video's files")
+            fresh = skill_snapshot(skill_dir)
+            restore_work(parent_id)
+            run_setup(skill_dir)
+            prev_words = previous_words(conn, parent_id)
+            text = redo_prompt(skill_dir, info, changes or {}, prev_words, code_files(fresh))
+            summary = run_agent(conn, rid, text, "Update the video to the new voiceover now.", tools=EDIT_TOOLS,
+                                max_minutes=EDIT_MAX_MINUTES, max_turns=EDIT_MAX_TURNS, model=EDIT_MODEL)
+        elif parent_id:
             set_step(conn, rid, "Opening your video's files")
             fresh = skill_snapshot(skill_dir)
             restore_work(parent_id)
@@ -672,7 +755,7 @@ def process(conn, job) -> int:
             summary = run_agent(conn, rid, system_prompt(skill_dir, info), "Make the video now. Start by reading the SKILL.md.")
         set_step(conn, rid, "Uploading the video")
         path = finish_upload(conn, rid, uid, project_id)
-        if parent_id:
+        if parent_id and kind != "redo":     # a redo changes the timing, so old cuts don't fit
             set_step(conn, rid, "Putting your cuts back")
             carry_cuts(conn, rid, uid, parent_id, path)
         with conn.cursor() as cur:
@@ -683,12 +766,16 @@ def process(conn, job) -> int:
         return 0
     except CannotDo as exc:
         log.info("edit %s declined: %s", rid, exc)
+        if kind == "redo":
+            restore_inputs(conn, project_id, parent_id)
         with conn.cursor() as cur:
             cur.execute("UPDATE renders SET status = 'failed', error = %s, finished_at = NOW() WHERE render_id = %s",
                         (str(exc)[:500], rid))
         return 0
     except Exception as exc:
         log.error("render %s failed: %s\n%s", rid, exc, traceback.format_exc())
+        if kind == "redo":
+            restore_inputs(conn, project_id, parent_id)
         with conn.cursor() as cur:
             cur.execute("UPDATE renders SET status = 'failed', error = %s, finished_at = NOW() WHERE render_id = %s",
                         (f"{type(exc).__name__}: {exc}"[:500], rid))

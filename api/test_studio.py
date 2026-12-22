@@ -149,3 +149,57 @@ def test_warm_starts_once(env, monkeypatch):
     assert c.post(f"/account/acc1/projects/{pid}/studio/warm").json() == {"started": True}
     assert c.post(f"/account/acc1/projects/{pid}/studio/warm").json() == {"started": False}
     assert started == [1]
+
+
+def test_redo_script_and_voice_with_undo(env, monkeypatch):
+    import voice
+    c, pid, pool, fpath = env
+    started, store = [], {}
+    monkeypatch.setattr(animate, "START_JOB", lambda: started.append(1))
+    monkeypatch.setattr(voice, "get_pool", lambda: pool)
+    monkeypatch.setattr(voice, "TTS", lambda vid, text, speed, **kw: {"audio": b"MP3", "duration": len(text) / 15,
+                                                                      "alignment": {"characters": list(text)}})
+    monkeypatch.setattr(voice, "PUT", lambda p, d: store.__setitem__(p, d))
+    deleted = []
+    monkeypatch.setattr(voice, "DELETE", lambda p: deleted.append(p))
+    base = f"/account/acc1/projects/{pid}/studio"
+    with pool.connection() as conn:
+        conn.execute("UPDATE voice_presets SET provider_voice_id = 'el_' || voice_id")
+        v1, v2 = [r[0] for r in conn.execute("SELECT voice_id FROM voice_presets ORDER BY voice_id LIMIT 2").fetchall()]
+        conn.execute("INSERT INTO scripts (project_id, beats, emotion, structure, hook_line) VALUES (%s, %s, 'moved', 'story', 'One.')",
+                     (pid, json.dumps([{"label": "hook", "text": "One."}, {"label": "turn", "text": "Two."}])))
+        for i, t in enumerate(["One.", "Two."]):
+            conn.execute("INSERT INTO voiceover_lines (project_id, beat_index, text, voice_id, speed, model, storage_path, duration_sec, alignment)"
+                         " VALUES (%s, %s, %s, %s, 1, 'm', %s, 1.0, '{}'::jsonb)", (pid, i, t, v1, f"vo/{i}-old.mp3"))
+        rid = conn.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, status, video_path, edit_segments)"
+                           " VALUES (%s, 'acc1', 'uid1', 'styles/a.zip', 'done', 'remixes/uid1/animate/r.mp4', '[[0, 2]]') RETURNING render_id",
+                           (pid,)).fetchone()[0]
+        conn.commit()
+    out = c.get(base).json()
+    assert out["script"]["beats"][1]["text"] == "Two." and out["script"]["voice_id"] == v1 and out["redos_left"] == 10
+    assert c.post(f"{base}/redo", json={"beats": ["One.", "Two."], "voice_id": v1, "speed": 1}).status_code == 400   # nothing changed
+    assert c.post(f"{base}/redo", json={"beats": ["One."], "voice_id": v1}).status_code == 400                      # wrong count
+    out = c.post(f"{base}/redo", json={"beats": ["One.", "Two, but new."], "voice_id": v1, "speed": 1}).json()
+    assert started and out["edits"][-1]["kind"] == "redo" and out["edits"][-1]["text"] == "Changed line 2"
+    assert out["redos_left"] == 9 and out["edits_left"] == 10 and out["script"]["beats"][1]["text"] == "Two, but new."
+    assert len(store) == 1 and deleted == []                         # only line 2 re-recorded, old take kept
+    with pool.connection() as conn:
+        snap = conn.execute("SELECT inputs FROM renders WHERE render_id = %s", (rid,)).fetchone()[0]
+        assert [ln["text"] for ln in snap["lines"]] == ["One.", "Two."]
+        ch = conn.execute("SELECT changes FROM renders WHERE kind = 'redo'").fetchone()[0]
+        assert ch == {"lines": [1], "voice": False, "old": {"1": "Two."}}
+        # the job finished it
+        conn.execute("UPDATE renders SET status = 'done', video_path = 'remixes/uid1/animate/n.mp4' WHERE kind = 'redo'")
+        conn.commit()
+    # narrator change re-records every line
+    out = c.post(f"{base}/redo", json={"beats": ["One.", "Two, but new."], "voice_id": v2, "speed": 1.1}).json()
+    assert out["edits"][-1]["text"] == "Changed the narrator" and len(store) == 3
+    with pool.connection() as conn:
+        conn.execute("UPDATE renders SET status = 'failed' WHERE status = 'queued'")
+        conn.commit()
+    # undo the line change: script + voiceover come back, the first video keeps its cuts
+    out = c.post(f"{base}/edits/undo").json()
+    assert out["render_id"] == str(rid) and out["segments"] == [[0, 2]]
+    assert out["script"]["beats"][1]["text"] == "Two." and out["script"]["voice_id"] == v1
+    with pool.connection() as conn:
+        assert conn.execute("SELECT storage_path FROM voiceover_lines WHERE project_id = %s AND beat_index = 1", (pid,)).fetchone()[0] == "vo/1-old.mp3"
