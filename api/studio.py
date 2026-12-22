@@ -17,6 +17,7 @@ project; Undo marks the newest edit 'undone' so the one before shows again.
 
 POST   /account/{id}/projects/{pid}/studio/edits       {text, at_sec}  queue a chat edit
 POST   /account/{id}/projects/{pid}/studio/edits/undo  undo the newest finished edit
+POST   /account/{id}/projects/{pid}/studio/warm        Studio opened: start the job early
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import time
 from typing import Callable
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -257,6 +259,26 @@ def chat_edit(account_id: str, project_id: str, body: ChatBody, uid: str = Depen
     except Exception as exc:  # the row stays queued; the next job run picks it up
         log.error("animate job trigger failed for edit of %s: %s: %s", project_id, type(exc).__name__, exc)
     return _out(r, edits)
+
+
+_last_warm: dict = {"t": 0.0}
+
+
+@router.post("/account/{account_id}/projects/{project_id}/studio/warm")
+def warm_studio(account_id: str, project_id: str, uid: str = Depends(verify_id_token)) -> dict:
+    """Studio opened: start an animate execution now, so it is up (it waits ~10 min)
+    by the time the creator asks for a change. At most one start per 5 min."""
+    assert_account_owner(account_id, uid)
+    now = time.time()
+    if now - _last_warm["t"] < 300:
+        return {"started": False}
+    _last_warm["t"] = now
+    try:
+        animate.START_JOB()
+    except Exception as exc:
+        log.error("warm start failed: %s: %s", type(exc).__name__, exc)
+        return {"started": False}
+    return {"started": True}
 
 
 @router.post("/account/{account_id}/projects/{project_id}/studio/edits/undo")
