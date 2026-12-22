@@ -1,0 +1,139 @@
+"""Animation styles + Animate routes (animate.py).
+
+The zip check runs everywhere. The route tests need a real Postgres
+(LIBRARY_TEST_DSN) with accounts acc1/acc2, video v1 and migrations 0038-0040;
+storage and the job trigger are faked."""
+import io
+import json
+import os
+import zipfile
+
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+
+import animate
+import voice
+from auth import verify_id_token
+
+DSN = os.getenv("LIBRARY_TEST_DSN")
+
+
+def _zip(files: dict) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for n, d in files.items():
+            zf.writestr(n, d)
+    return buf.getvalue()
+
+
+SKILL = "---\nname: unstuckstick-animation\ndescription: Animate videos in the pro style.\n---\n# Skill\n"
+
+
+def test_zip_with_skill_folder():
+    info = animate.inspect_skill_zip(_zip({"mystyle/SKILL.md": SKILL, "mystyle/pro.py": "x=1", "__MACOSX/mystyle/._pro.py": "junk"}))
+    assert info["name"] == "unstuckstick-animation" and info["description"].startswith("Animate") and info["file_count"] == 2
+
+
+def test_zip_with_skill_at_root():
+    assert animate.inspect_skill_zip(_zip({"SKILL.md": "# no frontmatter"}), "Fallback")["name"] == "Fallback"
+
+
+@pytest.mark.parametrize("files,msg", [
+    ({"a/b/SKILL.md": SKILL}, "no SKILL.md"),
+    ({"x/readme.md": "hi"}, "no SKILL.md"),
+    ({"SKILL.md": SKILL, "../evil.py": "x"}, "unsafe"),
+])
+def test_zip_rejected(files, msg):
+    with pytest.raises(HTTPException) as e:
+        animate.inspect_skill_zip(_zip(files))
+    assert msg in e.value.detail
+
+
+def test_not_a_zip():
+    with pytest.raises(HTTPException):
+        animate.inspect_skill_zip(b"hello")
+
+
+BEATS = [{"label": "Hook", "text": "In 1916, a tree had a man inside."}, {"label": "Outro", "text": "It was watching them."}]
+
+
+@pytest.fixture
+def env(monkeypatch):
+    if not DSN:
+        pytest.skip("LIBRARY_TEST_DSN not set")
+    from psycopg_pool import ConnectionPool
+    pool = ConnectionPool(conninfo=DSN, min_size=1, max_size=3, kwargs={"autocommit": False})
+    pool.wait()
+    store, started = {}, []
+    for mod in (animate, voice):
+        monkeypatch.setattr(mod, "get_pool", lambda: pool)
+        monkeypatch.setattr(mod, "assert_account_owner", lambda a, u: None)
+    monkeypatch.setattr(animate, "GET", lambda p: store[p])
+    monkeypatch.setattr(animate, "PUT", lambda p, d: store.__setitem__(p, d))
+    monkeypatch.setattr(animate, "DELETE", lambda p: store.pop(p, None))
+    monkeypatch.setattr(animate, "START_JOB", lambda: started.append(1))
+    app = FastAPI()
+    app.include_router(animate.router)
+    app.dependency_overrides[verify_id_token] = lambda: "uid1"
+    with pool.connection() as conn:
+        conn.execute("DELETE FROM projects")
+        conn.execute("DELETE FROM animation_styles")
+        pid = conn.execute("INSERT INTO projects (account_id, user_id, video_id, status) VALUES ('acc1', 'uid1', 'v1', 'voice')"
+                           " RETURNING project_id").fetchone()[0]
+        conn.execute("INSERT INTO scripts (project_id, beats) VALUES (%s, %s)", (pid, json.dumps(BEATS)))
+        conn.commit()
+    yield TestClient(app), str(pid), store, started, pool
+    pool.close()
+
+
+def _voice_lines(pool, pid, n=2):
+    with pool.connection() as conn:
+        for i in range(n):
+            conn.execute("INSERT INTO voiceover_lines (project_id, beat_index, text, voice_id, speed, model, storage_path)"
+                         " VALUES (%s, %s, %s, 'calm_narrator', 1, 'm', %s)", (pid, i, BEATS[i]["text"], f"voice/{i}.mp3"))
+        conn.commit()
+
+
+def test_upload_style_moves_zip_and_replaces(env):
+    c, pid, store, started, pool = env
+    assert c.get("/account/acc1/style").json() == {"style": None}
+    assert c.put("/account/acc1/style", json={"path": "users/uid2/styles/acc1.zip"}).status_code == 400
+    assert c.put("/account/acc1/style", json={"path": "users/uid1/styles/acc1.zip"}).status_code == 404
+    store["users/uid1/styles/acc1.zip"] = _zip({"s/SKILL.md": SKILL, "s/pro.py": "x"})
+    out = c.put("/account/acc1/style", json={"path": "users/uid1/styles/acc1.zip"}).json()["style"]
+    assert out["name"] == "unstuckstick-animation" and out["file_count"] == 2
+    assert "users/uid1/styles/acc1.zip" not in store and any(k.startswith("styles/acc1/") for k in store)
+    store["users/uid1/styles/acc1.zip"] = _zip({"SKILL.md": "---\nname: v2\n---"})
+    assert c.put("/account/acc1/style", json={"path": "users/uid1/styles/acc1.zip"}).json()["style"]["name"] == "v2"
+    assert c.get("/account/acc1/style").json()["style"]["name"] == "v2"
+
+
+def test_animate_needs_style_and_full_voiceover(env):
+    c, pid, store, started, pool = env
+    r = c.post(f"/account/acc1/projects/{pid}/animate")
+    assert r.status_code == 409 and "skill" in r.json()["detail"]
+    store["users/uid1/styles/acc1.zip"] = _zip({"SKILL.md": SKILL})
+    c.put("/account/acc1/style", json={"path": "users/uid1/styles/acc1.zip"})
+    _voice_lines(pool, pid, 1)
+    r = c.post(f"/account/acc1/projects/{pid}/animate")
+    assert r.status_code == 409 and "voiceover" in r.json()["detail"]
+
+
+def test_animate_queues_once_and_reports(env):
+    c, pid, store, started, pool = env
+    store["users/uid1/styles/acc1.zip"] = _zip({"SKILL.md": SKILL})
+    c.put("/account/acc1/style", json={"path": "users/uid1/styles/acc1.zip"})
+    _voice_lines(pool, pid)
+    r1 = c.post(f"/account/acc1/projects/{pid}/animate").json()["render"]
+    assert r1["status"] == "queued" and started == [1]
+    r2 = c.post(f"/account/acc1/projects/{pid}/animate").json()["render"]
+    assert r2["render_id"] == r1["render_id"] and started == [1]   # no second run while one is queued
+    with pool.connection() as conn:
+        conn.execute("UPDATE renders SET status = 'done', video_path = 'remixes/uid1/animate/x.mp4' WHERE render_id = %s", (r1["render_id"],))
+        conn.commit()
+        assert conn.execute("SELECT status FROM projects WHERE project_id = %s", (pid,)).fetchone()[0] == "visuals"
+    out = c.get(f"/account/acc1/projects/{pid}/animate").json()
+    assert out["style"] == "unstuckstick-animation" and out["render"]["status"] == "done"
+    assert out["render"]["video_url"].endswith("/o/remixes%2Fuid1%2Fanimate%2Fx.mp4?alt=media")
+    assert c.get("/account/acc1/projects/00000000-0000-0000-0000-000000000000/animate").status_code == 404

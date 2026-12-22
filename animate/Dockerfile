@@ -1,0 +1,14 @@
+FROM python:3.11-slim
+
+# ffmpeg + cairo + fonts for code-drawn animation skills.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg libcairo2 fontconfig fonts-dejavu-core ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt
+COPY worker.py .
+
+# REQUIRED env (set on the Cloud Run Job, not baked in): DATABASE_URL, ANTHROPIC_API_KEY
+CMD ["python", "-u", "worker.py"]
