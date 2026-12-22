@@ -359,6 +359,16 @@ def generate_voiceover(account_id: str, project_id: str, body: GenerateBody,
             _check_caps(cur, uid, sum(len(beats[i]["text"]) for i in todo))
         conn.commit()
 
+    record_lines(account_id, project_id, uid, preset, body.voice_id, speed, beats, todo)
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        out = _voiceover_out(cur, account_id, project_id)
+    return out
+
+
+def record_lines(account_id: str, project_id: str, uid: str, preset: dict, voice_id: str, speed: float,
+                 beats: list[dict], todo: list[int], delete_old: bool = True) -> int:
+    """Voice beats[i] for i in todo and store them as the project's lines.
+    delete_old=False keeps the replaced mp3s (Studio: an earlier version may still use them)."""
     # No DB connection is held while ElevenLabs works.
     made = 0
     for i in todo:
@@ -382,7 +392,7 @@ def generate_voiceover(account_id: str, project_id: str, body: GenerateBody,
             cur.execute(
                 "INSERT INTO voice_generations (user_id, account_id, project_id, beat_index, voice_id, model, chars)"
                 " VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                (uid, account_id, project_id, i, body.voice_id, MODEL, len(text)),
+                (uid, account_id, project_id, i, voice_id, MODEL, len(text)),
             )
             cur.execute("SELECT storage_path FROM voiceover_lines WHERE project_id = %s AND beat_index = %s",
                         (project_id, i))
@@ -395,7 +405,7 @@ def generate_voiceover(account_id: str, project_id: str, body: GenerateBody,
                 "  voice_id = EXCLUDED.voice_id, speed = EXCLUDED.speed, model = EXCLUDED.model,"
                 "  storage_path = EXCLUDED.storage_path, duration_sec = EXCLUDED.duration_sec,"
                 "  alignment = EXCLUDED.alignment, created_at = NOW()",
-                (project_id, i, text, body.voice_id, speed, MODEL, path, res["duration"],
+                (project_id, i, text, voice_id, speed, MODEL, path, res["duration"],
                  _json(res["alignment"])),
             )
             # The project is now on the Voiceover step.
@@ -405,14 +415,11 @@ def generate_voiceover(account_id: str, project_id: str, body: GenerateBody,
                 (project_id,),
             )
             conn.commit()
-        if old and old[0] != path:
+        if old and old[0] != path and delete_old:
             DELETE(old[0])
         made += 1
-
-    with get_pool().connection() as conn, conn.cursor() as cur:
-        out = _voiceover_out(cur, account_id, project_id)
-    log.info("voiceover %s: made %d of %d lines (voice=%s speed=%s)", project_id, made, len(todo), body.voice_id, speed)
-    return out
+    log.info("voiceover %s: made %d of %d lines (voice=%s speed=%s)", project_id, made, len(todo), voice_id, speed)
+    return made
 
 
 def _json(v) -> str | None:

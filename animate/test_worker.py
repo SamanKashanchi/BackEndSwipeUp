@@ -182,6 +182,41 @@ def test_render_end_to_end(tmp_path, monkeypatch):
         cur.execute("SELECT status, error, video_path FROM renders WHERE render_id = %s", (nid,))
         assert cur.fetchone() == ("failed", "That needs a new voiceover.", None)
 
+    # ── script/voice redo: new voice in, old timings given, no cuts carried; a failed one puts the old script back ──
+    snap = {"beats": [{"label": "a", "text": t} for t in texts], "hook_line": texts[0],
+            "lines": [{"beat_index": i, "text": t, "voice_id": "calm_narrator", "speed": 1.0, "model": "m", "storage_path": f"voice/{i}.mp3",
+                       "duration_sec": 1.5, "alignment": {"characters": list(t), "character_start_times_seconds": [k * 0.05 for k in range(len(t))],
+                                                          "character_end_times_seconds": [k * 0.05 + 0.05 for k in range(len(t))]}}
+                      for i, t in enumerate(texts)]}
+    with conn.cursor() as cur:
+        cur.execute("UPDATE renders SET inputs = %s WHERE render_id = %s", (json.dumps(snap), eid))
+        cur.execute("UPDATE voiceover_lines SET text = 'It saw everything.' WHERE project_id = %s AND beat_index = 1", (pid,))
+        cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, parent_id, instruction, kind, changes)"
+                    " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', %s, 'Changed line 2', 'redo', %s) RETURNING render_id",
+                    (pid, eid, json.dumps({"lines": [1], "voice": False, "old": {"1": "It watched them."}})))
+        did = cur.fetchone()[0]
+    redo = FakeClient([
+        [("bash", {"command": "ls input_prev; cat skill/mystyle/r002.py; cat input/script.txt"})],
+        [("bash", {"command": "ffmpeg -v error -y -f lavfi -i color=c=green:s=1080x1920:d=3 -i input/voice.wav "
+                              "-c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output/final.mp4"})],
+        [("done", {"summary": "Re-timed the video and redrew line 2."})],
+    ])
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: redo)
+    assert worker.main() == 0
+    assert 'Line 2 was: "It watched them."' in redo.system[0] and "It saw everything." in redo.system[0]
+    out = redo.seen[1][0]["content"]
+    assert "words_display.json" in out and "in skill" in out
+    with conn.cursor() as cur:
+        cur.execute("SELECT status, reply, edited_path, edit_segments FROM renders WHERE render_id = %s", (did,))
+        assert cur.fetchone() == ("done", "Re-timed the video and redrew line 2.", None, None)
+        cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, parent_id, instruction, kind, changes)"
+                    " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', %s, 'Changed line 2', 'redo', '{}') RETURNING render_id", (pid, eid))
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: FakeClient([[("cannot", {"reason": "No code."})]]))
+    assert worker.main() == 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT text FROM voiceover_lines WHERE project_id = %s AND beat_index = 1", (pid,))
+        assert cur.fetchone()[0] == "It watched them."                         # parent's voiceover is back
+
 
 SHOT_CODE = """import sys
 def s_a(ctx, t):
