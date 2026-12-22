@@ -595,6 +595,60 @@ def script_beat(body: BeatBody, uid: str = Depends(verify_id_token)) -> dict:
     return result
 
 
+class BeatOptionsBody(BeatBody):
+    style: Literal["shorter", "punchier", "simpler", "different"] | None = None
+    exclude: list[str] = Field(default_factory=list, max_length=30)  # options already shown
+
+
+class BeatOptionsOut(BaseModel):
+    options: list[str]
+
+
+STYLE_ASK = {
+    "shorter": "Make each one clearly shorter than the current line.",
+    "punchier": "Make each one punchier: stronger verbs, more tension, a sharper picture.",
+    "simpler": "Make each one simpler: everyday words a 12-year-old gets on first listen.",
+    "different": "Take a clearly different angle from the current line.",
+}
+
+
+@router.post("/script/beat-options")
+def script_beat_options(body: BeatOptionsBody, uid: str = Depends(verify_id_token)) -> dict:
+    """3 alternatives for one line (line 1 = the hook), to pick by tapping in Studio."""
+    assert_account_owner(body.brief.account_id, uid)
+    _rate_limit(uid)
+    ctx = _context(body.brief)
+    emo = EMOTION_BY_ID[body.emotion]
+    labels = _labels(body.structure)
+    i = body.index
+    script = "\n".join(f"{n + 1}. {labels[n]}: {b.text}" for n, b in enumerate(body.beats))
+    style = STYLE_ASK.get(body.style or "", "")
+    avoid = ""
+    if body.exclude:
+        avoid = "\nDo not repeat or closely paraphrase these:\n- " + "\n- ".join(_clean(x, 300) for x in body.exclude[-15:])
+    if i == 0:
+        task = (f"Hook types:\n{_hook_list()}\n{hook_guide(emo['hooks'])}\n\n"
+                f"Write 3 new hooks to replace line 1, one each of these types: {', '.join(emo['hooks'])}. "
+                "Each is max 15 words, under 3 seconds, puts one clear picture in the viewer's head and opens a "
+                "question that the rest of the script (unchanged) answers. Never start with a date, a name or \"studies show\".")
+    else:
+        per_beat = max(5, round(target_words(body.length_sec) / 5))
+        task = (f"{structure_guide(body.structure)}\n"
+                f"Write 3 different versions of line {i + 1} ({labels[i]}), about {per_beat} words each, "
+                "each clearly different from the current one and from each other, flowing from the line before "
+                "and into the line after.")
+    out: BeatOptionsOut = _call(
+        f"{_brief_text(ctx)}\n\nViewers should feel: {emo['name']}.\n{feeling_guide(body.emotion)}\n"
+        f"Current script:\n{script}\n\n{task} {style}{avoid}\nReturn `options`: exactly 3 strings, only the spoken words.",
+        BeatOptionsOut,
+        model=body.model,
+    )
+    opts = [o.strip() for o in out.options if o.strip()][:3]
+    if not opts:
+        raise HTTPException(status_code=502, detail="AI returned no options, try again")
+    return {"options": opts, "ai": _ai()}
+
+
 @router.post("/script/hook-check")
 def script_hook_check(body: HookCheckBody, uid: str = Depends(verify_id_token)) -> dict:
     """Check a hook the creator edited by hand. Warns if it starts slow."""
