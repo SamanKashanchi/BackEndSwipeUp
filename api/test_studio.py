@@ -139,3 +139,13 @@ def test_chat_edit_cap_and_undo(env, monkeypatch):
         conn.execute("UPDATE renders SET status = 'done' WHERE status = 'queued'")
         conn.commit()
     assert c.post(f"{base}/edits", json={"text": "pink"}).status_code == 429
+
+
+def test_warm_starts_once(env, monkeypatch):
+    c, pid, pool, fpath = env
+    started = []
+    monkeypatch.setattr(animate, "START_JOB", lambda: started.append(1))
+    monkeypatch.setitem(studio._last_warm, "t", 0.0)
+    assert c.post(f"/account/acc1/projects/{pid}/studio/warm").json() == {"started": True}
+    assert c.post(f"/account/acc1/projects/{pid}/studio/warm").json() == {"started": False}
+    assert started == [1]

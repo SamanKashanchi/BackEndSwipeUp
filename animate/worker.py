@@ -54,6 +54,11 @@ MAX_MINUTES = float(os.getenv("ANIMATE_MAX_MINUTES", "50"))
 MAX_TURNS = int(os.getenv("ANIMATE_MAX_TURNS", "160"))
 EDIT_MAX_MINUTES = float(os.getenv("ANIMATE_EDIT_MAX_MINUTES", "20"))
 EDIT_MAX_TURNS = int(os.getenv("ANIMATE_EDIT_MAX_TURNS", "60"))
+# After its work, ONE execution stays up this long to take chat edits at once
+# (a new execution needs ~1.5 min to start). Others exit. Studio opening starts one.
+LINGER_SECONDS = float(os.getenv("ANIMATE_LINGER_SECONDS", "600"))
+TASK_TIMEOUT = float(os.getenv("ANIMATE_TASK_TIMEOUT", "3600"))
+LINGER_LOCK = 774201
 PRICE_IN = float(os.getenv("ANIMATE_PRICE_IN", "5"))
 PRICE_OUT = float(os.getenv("ANIMATE_PRICE_OUT", "25"))
 WORK = Path(os.getenv("ANIMATE_WORK", "/work"))
@@ -72,14 +77,14 @@ def db():
     return psycopg.connect(os.environ["DATABASE_URL"], autocommit=True, prepare_threshold=None)
 
 
-def claim(conn):
+def claim(conn, edits_only: bool = False):
     with conn.cursor() as cur:
         # a render left 'running' by a crashed execution is failed after 75 min
         cur.execute("UPDATE renders SET status = 'failed', error = 'timed out', finished_at = NOW()"
                     " WHERE status = 'running' AND started_at < NOW() - INTERVAL '75 minutes'")
         cur.execute(
             "UPDATE renders SET status = 'running', started_at = NOW(), step = 'Starting', model = %s"
-            " WHERE render_id = (SELECT render_id FROM renders WHERE status = 'queued' ORDER BY created_at"
+            " WHERE render_id = (SELECT render_id FROM renders WHERE status = 'queued'" + (" AND parent_id IS NOT NULL" if edits_only else "") + " ORDER BY created_at"
             "                    FOR UPDATE SKIP LOCKED LIMIT 1)"
             " RETURNING render_id, project_id, account_id, user_id, style_path, parent_id, instruction, at_sec",
             (MODEL,),
@@ -511,10 +516,39 @@ def carry_cuts(conn, rid, uid, parent_id, video_path: str) -> None:
 
 def main() -> int:
     conn = db()
+    try:
+        return _main(conn)
+    finally:
+        conn.close()   # releases the linger lock
+
+
+def _main(conn) -> int:
+    t0 = time.monotonic()
     job = claim(conn)
+    code = process(conn, job) if job is not None else 0
     if job is None:
         log.info("nothing queued")
-        return 0
+    # stay up for chat edits, unless another execution already does
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (LINGER_LOCK,))
+        if not cur.fetchone()[0]:
+            return code
+    idle_since = time.monotonic()
+    while True:
+        if TASK_TIMEOUT - (time.monotonic() - t0) < EDIT_MAX_MINUTES * 60 + 300:
+            return code
+        job = claim(conn, edits_only=True)
+        if job is not None:
+            process(conn, job)
+            idle_since = time.monotonic()
+            continue
+        if time.monotonic() - idle_since > LINGER_SECONDS:
+            log.info("no edits for %ds, exiting", LINGER_SECONDS)
+            return code
+        time.sleep(2)
+
+
+def process(conn, job) -> int:
     rid, project_id, account_id, uid, style_path, parent_id, instruction, at_sec = job
     log.info("render %s project %s account %s%s", rid, project_id, account_id, f" (edit of {parent_id})" if parent_id else "")
     try:

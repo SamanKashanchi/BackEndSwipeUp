@@ -78,6 +78,7 @@ class FakeClient:
 def test_render_end_to_end(tmp_path, monkeypatch):
     root = tmp_path / "bucket"; work = tmp_path / "work"
     monkeypatch.setattr(worker, "WORK", work)
+    monkeypatch.setattr(worker, "LINGER_SECONDS", 0.5)
     monkeypatch.setattr(worker, "_bucket", lambda: FakeBucket(root))
     fake = FakeClient()
     monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: fake)
@@ -163,9 +164,19 @@ def test_render_end_to_end(tmp_path, monkeypatch):
         cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, parent_id, instruction)"
                     " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', %s, 'change the second line to say hello') RETURNING render_id", (pid, eid))
         nid = cur.fetchone()[0]
-    no = FakeClient([[("cannot", {"reason": "That needs a new voiceover."})]])
-    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: no)
+        cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, parent_id, instruction)"
+                    " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', %s, 'and another') RETURNING render_id", (pid, eid))
+        nid2 = cur.fetchone()[0]
+    runs = []
+    def make():
+        runs.append(FakeClient([[("cannot", {"reason": "That needs a new voiceover."})]])); return runs[-1]
+    monkeypatch.setattr(worker.anthropic, "Anthropic", make)
     assert worker.main() == 0
+    no = runs[0]
+    assert len(runs) == 2                                                           # the warm execution took the 2nd edit too
+    with conn.cursor() as cur:
+        cur.execute("SELECT status FROM renders WHERE render_id = %s", (nid2,))
+        assert cur.fetchone()[0] == "failed"
     assert '"make it blue" -> Made the background blue.' in no.system[0]            # earlier change in the history
     with conn.cursor() as cur:
         cur.execute("SELECT status, error, video_path FROM renders WHERE render_id = %s", (nid,))
