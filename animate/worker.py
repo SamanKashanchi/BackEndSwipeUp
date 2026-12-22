@@ -24,7 +24,7 @@ one line (renders.reply). The parent's timeline cuts are applied on top.
 
 Env: DATABASE_URL, ANTHROPIC_API_KEY (required); ANIMATE_MODEL (default claude-opus-5-5),
 VOICE_BUCKET, ANIMATE_MAX_MINUTES (default 50), ANIMATE_MAX_TURNS (default 160),
-ANIMATE_PRICE_IN / ANIMATE_PRICE_OUT ($ per million tokens, for the cost estimate only).
+ANIMATE_EDIT_MODEL (chat edits, default claude-sonnet-5-6). Cost estimate uses PRICES below.
 """
 from __future__ import annotations
 
@@ -59,8 +59,9 @@ EDIT_MAX_TURNS = int(os.getenv("ANIMATE_EDIT_MAX_TURNS", "60"))
 LINGER_SECONDS = float(os.getenv("ANIMATE_LINGER_SECONDS", "600"))
 TASK_TIMEOUT = float(os.getenv("ANIMATE_TASK_TIMEOUT", "3600"))
 LINGER_LOCK = 774201
-PRICE_IN = float(os.getenv("ANIMATE_PRICE_IN", "5"))
-PRICE_OUT = float(os.getenv("ANIMATE_PRICE_OUT", "25"))
+EDIT_MODEL = os.getenv("ANIMATE_EDIT_MODEL", "claude-sonnet-5-6")
+# $ per million tokens (input, output); cache writes 1.25x input, cache reads 0.05x input.
+PRICES = {"claude-opus-5-6": (4, 20), "claude-opus-5-5": (4, 20), "claude-sonnet-5-6": (2, 10), "claude-sonnet-5-5": (2, 10)}
 WORK = Path(os.getenv("ANIMATE_WORK", "/work"))
 
 
@@ -83,11 +84,12 @@ def claim(conn, edits_only: bool = False):
         cur.execute("UPDATE renders SET status = 'failed', error = 'timed out', finished_at = NOW()"
                     " WHERE status = 'running' AND started_at < NOW() - INTERVAL '75 minutes'")
         cur.execute(
-            "UPDATE renders SET status = 'running', started_at = NOW(), step = 'Starting', model = %s"
+            "UPDATE renders SET status = 'running', started_at = NOW(), step = 'Starting',"
+            " model = CASE WHEN parent_id IS NULL THEN %s ELSE %s END"
             " WHERE render_id = (SELECT render_id FROM renders WHERE status = 'queued'" + (" AND parent_id IS NOT NULL" if edits_only else "") + " ORDER BY created_at"
             "                    FOR UPDATE SKIP LOCKED LIMIT 1)"
             " RETURNING render_id, project_id, account_id, user_id, style_path, parent_id, instruction, at_sec",
-            (MODEL,),
+            (MODEL, EDIT_MODEL),
         )
         return cur.fetchone()
 
@@ -245,7 +247,26 @@ Deliver /work/output/final.mp4 (the format the skill asks for; if it does not sa
 You have about {int(MAX_MINUTES)} minutes in total, so do not loop on polish: one round of stills, fixes, then the full render. Call progress with a short note at each stage (the creator sees it). {NOTES_RULE} Call done when final.mp4 is ready. There is no human to ask: decide yourself."""
 
 
-def edit_prompt(skill_dir: Path, info: dict, instruction: str, at_sec, history: list, near: str) -> str:
+def shot_block(shot, fps: float) -> str:
+    if not shot:
+        return ""
+    end = f"{shot['end']:.2f}" if shot["end"] is not None else "the end"
+    a = int(round(shot["start"] * fps))
+    b = int(round(shot["end"] * fps)) - 1 if shot["end"] is not None else None
+    frames = f"frames {a} to {b}" if b is not None else f"frames {a} to the last frame"
+    return f"""
+THE SHOT AT THE PLAYHEAD (found for you, so you don't need to read the rest of the file):
+{shot['file']}, function {shot['name']} (lines {shot['lines'][0]}-{shot['lines'][1]}), on screen {shot['start']:.2f} s to {end} = {frames} at {fps:g} fps.
+{shot['source']}
+
+How this file renders (its __main__ block):
+{shot['main']}
+
+Fastest path: 1) edit_file this function (the request is probably about it; read other code only if the change needs a helper you can't see). 2) In ONE bash call, render just those frames into a new folder with the command above, then `sh /work/splice.sh THAT_FOLDER {a} {b if b is not None else 'LAST'}` (it swaps them into /work/prev/final.mp4, keeps the audio, writes /work/output/final.mp4), then grab one still from the middle of the shot with ffmpeg. 3) view_image the still. 4) done.
+"""
+
+
+def edit_prompt(skill_dir: Path, info: dict, instruction: str, at_sec, history: list, near: str, shot_text: str = "") -> str:
     where = f"The creator's playhead was at {at_sec:.1f} s of this video" + (f", where the voice says: \"{near}\"" if near else "") + \
         ". They are probably talking about the shot on screen there." if at_sec is not None else "They did not point at a moment."
     past = "".join(f"\n- \"{t}\" -> {r}" for t, r in history) or " none"
@@ -256,11 +277,11 @@ def edit_prompt(skill_dir: Path, info: dict, instruction: str, at_sec, history: 
 The creator asks: "{instruction}"
 {where}
 Earlier changes in this chat (already in the code):{past}
-
+{shot_text}
 Rules:
 - Change only visuals and sound effects. Never change the words, the voiceover, the timing of the voice or the video length. If the request needs that, or is unclear, call cannot with a short reason.
 - Change as little as possible: edit the shot(s) or sound cues the request is about and keep everything else exactly as it is, in the skill's style.
-- BE FAST: the creator is waiting. Aim for under 10 tool calls. Don't read files you don't need, the skill's setup already ran (fonts and packages are in place), don't re-check things that worked before.
+- BE FAST and cheap: the creator is waiting. Aim for 4 or 5 tool calls. Don't read files you don't need, the skill's setup already ran (fonts and packages are in place), don't re-check things that worked before.
 - The current video is /work/prev/final.mp4. Re-render ONLY what changed and splice it in:
   * visual change: render just the frames of the changed shot(s) (most skills can render a frame range), encode that piece with the same settings (fps, size, codec), and replace that time range of /work/prev/final.mp4's video with ffmpeg, keeping the audio as is.
   * sound-effect change: re-mix the audio the way the skill does and put it on /work/prev/final.mp4's video with -c:v copy.
@@ -342,7 +363,8 @@ class CannotDo(Exception):
     """The edit agent said the request can't be done (shown to the creator)."""
 
 
-def run_agent(conn, rid, system_text: str, first: str, tools=None, max_minutes: float = MAX_MINUTES, max_turns: int = MAX_TURNS) -> str:
+def run_agent(conn, rid, system_text: str, first: str, tools=None, max_minutes: float = MAX_MINUTES, max_turns: int = MAX_TURNS,
+              model: str = MODEL) -> str:
     client = anthropic.Anthropic()
     ctx = {"conn": conn, "rid": rid, "done": None, "cannot": None, "edit": tools is not None and tools is not TOOLS}
     messages = [{"role": "user", "content": [{"type": "text", "text": first}]}]
@@ -357,12 +379,13 @@ def run_agent(conn, rid, system_text: str, first: str, tools=None, max_minutes: 
         if left < 8 and turn % 5 == 0:
             messages[-1]["content"].append({"type": "text", "text": f"[{left:.0f} minutes left: finish the render and call done now.]"})
         _move_cache_mark(messages)
-        with client.messages.stream(model=MODEL, max_tokens=32000, system=system, tools=tools, messages=messages) as stream:
+        with client.messages.stream(model=model, max_tokens=32000, system=system, tools=tools, messages=messages) as stream:
             msg = stream.get_final_message()
         u = msg.usage
         cin = (u.input_tokens or 0); cw = getattr(u, "cache_creation_input_tokens", 0) or 0; cr = getattr(u, "cache_read_input_tokens", 0) or 0
         usage["in"] += cin + cw + cr; usage["out"] += u.output_tokens or 0
-        usage["cost"] += (cin * PRICE_IN + cw * PRICE_IN * 1.25 + cr * PRICE_IN * 0.1 + (u.output_tokens or 0) * PRICE_OUT) / 1e6
+        p_in, p_out = PRICES.get(model, (4, 20))
+        usage["cost"] += (cin * p_in + cw * p_in * 1.25 + cr * p_in * 0.05 + (u.output_tokens or 0) * p_out) / 1e6
         set_usage(conn, rid, usage)
         messages.append({"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in msg.content]})
         calls = [b for b in msg.content if b.type == "tool_use"]
@@ -441,6 +464,16 @@ def fetch_previous(conn, parent_id) -> Path:
     return dest
 
 
+def video_fps(path: Path) -> float:
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True).stdout.strip()
+    try:
+        a, b = r.split("/")
+        return float(a) / float(b)
+    except Exception:
+        return 30.0
+
+
 def run_setup(skill_dir: Path) -> None:
     """Run the skill's setup.sh (fonts into $HOME, packages) so the edit agent doesn't spend a turn on it."""
     setup = skill_dir / "setup.sh"
@@ -449,6 +482,69 @@ def run_setup(skill_dir: Path) -> None:
     (WORK / "tmp").mkdir(exist_ok=True)
     r = subprocess.run(["sh", str(setup)], cwd=skill_dir, env=_clean_env(), capture_output=True, text=True, timeout=600)
     log.info("setup.sh exit %s: %s", r.returncode, (r.stdout + r.stderr)[-500:])
+
+
+def skill_snapshot(skill_dir: Path) -> dict:
+    return {str(p.relative_to(WORK)): p.read_bytes() for p in (WORK / "skill").rglob("*.py")}
+
+
+SHOTS_RE = re.compile(r"^SHOTS\s*=\s*\[(.*?)\]\s*$", re.S | re.M)
+SHOT_RE = re.compile(r"\(\s*([0-9.]+)\s*,\s*([A-Za-z_]\w*)\s*\)")
+
+
+def find_shot(fresh: dict, at_sec):
+    """In the video's own code (a .py the render wrote or changed, with a
+    `SHOTS = [(start, fn), ...]` list), the shot on screen at at_sec.
+    Returns {file, name, start, end, source, lines, main} or None."""
+    import ast
+    if at_sec is None:
+        return None
+    cands = []
+    for p in list(WORK.glob("*.py")) + list((WORK / "skill").rglob("*.py")):
+        rel = str(p.relative_to(WORK))
+        data = p.read_bytes()
+        if fresh.get(rel) == data:
+            continue                       # untouched skill example
+        text = data.decode(errors="replace")
+        m = SHOTS_RE.search(text)
+        if m:
+            cands.append((p, text, m))
+    if len(cands) != 1:
+        return None
+    p, text, m = cands[0]
+    shots = [(float(a), n) for a, n in SHOT_RE.findall(m.group(1))]
+    if not shots:
+        return None
+    i = max([k for k, (a, _) in enumerate(shots) if a <= at_sec + 1e-6] or [0])
+    start, name = shots[i]
+    end = shots[i + 1][0] if i + 1 < len(shots) else None
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    lines = text.splitlines()
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name), None)
+    if fn is None:
+        return None
+    main = next((n for n in tree.body if isinstance(n, ast.If) and "__main__" in ast.unparse(n.test)), None)
+    num = lambda a, b: "\n".join(f"{k}\t{lines[k - 1]}" for k in range(a, b + 1))
+    return {"file": str(p), "name": name, "start": start, "end": end,
+            "lines": (fn.lineno, fn.end_lineno), "source": num(fn.lineno, fn.end_lineno),
+            "main": num(main.lineno, main.end_lineno) if main else ""}
+
+
+SPLICE_SH = r"""#!/bin/sh
+# Replace frames FIRST..LAST of /work/prev/final.mp4 with new frames, keep its audio.
+# usage: sh /work/splice.sh FRAMES_DIR FIRST LAST [PATTERN]   (PATTERN default %05d.jpg, files numbered FIRST..LAST)
+set -e
+DIR="$1"; A="$2"; B="$3"; PAT="${4:-%05d.jpg}"
+FPS=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 /work/prev/final.mp4)
+mkdir -p /work/output
+ffmpeg -v error -y -i /work/prev/final.mp4 -framerate "$FPS" -start_number "$A" -i "$DIR/$PAT" -filter_complex \
+ "[0:v]trim=end_frame=$A,setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS,format=yuv420p[b];[0:v]trim=start_frame=$((B+1)),setpts=PTS-STARTPTS[c];[a][b][c]concat=n=3:v=1:a=0[v]" \
+ -map "[v]" -map 0:a? -c:v libx264 -preset veryfast -crf 19 -pix_fmt yuv420p -r "$FPS" -c:a copy -movflags +faststart /work/output/final.mp4
+echo "wrote /work/output/final.mp4 ($(ffprobe -v error -show_entries format=duration -of csv=p=0 /work/output/final.mp4) s, was $(ffprobe -v error -show_entries format=duration -of csv=p=0 /work/prev/final.mp4) s)"
+"""
 
 
 def edit_history(conn, parent_id) -> list:
@@ -561,12 +657,16 @@ def process(conn, job) -> int:
         info = build_inputs(conn, project_id, WORK / "input")
         if parent_id:
             set_step(conn, rid, "Opening your video's files")
+            fresh = skill_snapshot(skill_dir)
             restore_work(parent_id)
-            fetch_previous(conn, parent_id)
+            prev = fetch_previous(conn, parent_id)
             run_setup(skill_dir)
-            text = edit_prompt(skill_dir, info, instruction or "", at_sec, edit_history(conn, parent_id), words_near(WORK / "input", at_sec))
+            (WORK / "splice.sh").write_text(SPLICE_SH)
+            shot = find_shot(fresh, at_sec)
+            text = edit_prompt(skill_dir, info, instruction or "", at_sec, edit_history(conn, parent_id), words_near(WORK / "input", at_sec),
+                               shot_block(shot, video_fps(prev)))
             summary = run_agent(conn, rid, text, "Make the change now.", tools=EDIT_TOOLS,
-                                max_minutes=EDIT_MAX_MINUTES, max_turns=EDIT_MAX_TURNS)
+                                max_minutes=EDIT_MAX_MINUTES, max_turns=EDIT_MAX_TURNS, model=EDIT_MODEL)
         else:
             set_step(conn, rid, "Reading your skill")
             summary = run_agent(conn, rid, system_prompt(skill_dir, info), "Make the video now. Start by reading the SKILL.md.")
