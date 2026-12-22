@@ -235,7 +235,7 @@ def _render_out(r) -> dict | None:
 
 def _latest(cur, project_id: str):
     cur.execute("SELECT render_id, status, step, video_path, error, created_at, finished_at FROM renders"
-                " WHERE project_id = %s ORDER BY created_at DESC LIMIT 1", (project_id,))
+                " WHERE project_id = %s AND parent_id IS NULL ORDER BY created_at DESC LIMIT 1", (project_id,))
     return cur.fetchone()
 
 
@@ -274,7 +274,7 @@ def start_animate(account_id: str, project_id: str, uid: str = Depends(verify_id
             last = _latest(cur, project_id)
             if last is not None and last[1] in ("queued", "running"):
                 return {"render": _render_out(last)}
-            cur.execute("SELECT COUNT(*) FROM renders WHERE user_id = %s AND created_at > NOW() - INTERVAL '1 day'", (uid,))
+            cur.execute("SELECT COUNT(*) FROM renders WHERE user_id = %s AND parent_id IS NULL AND created_at > NOW() - INTERVAL '1 day'", (uid,))
             if cur.fetchone()[0] >= DAILY_RUNS:
                 raise HTTPException(status_code=429, detail=f"daily limit reached ({DAILY_RUNS} videos a day)")
             cur.execute(

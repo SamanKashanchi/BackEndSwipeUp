@@ -87,3 +87,55 @@ def test_save_cut_and_revert(env):
     c.put(f"/account/acc1/projects/{pid}/studio", json={"segments": [[0, 2]]})
     out = c.put(f"/account/acc1/projects/{pid}/studio", json={"segments": [[0, 10]]}).json()
     assert out["edited_url"] is None
+
+
+def test_to_source_time():
+    assert studio.to_source_time(3, None) == 3
+    assert studio.to_source_time(0.5, [[0, 1], [2.5, 4]]) == 0.5
+    assert studio.to_source_time(1.5, [[0, 1], [2.5, 4]]) == 3.0
+    assert studio.to_source_time(99, [[0, 1], [2.5, 4]]) == 4
+
+
+def test_chat_edit_cap_and_undo(env, monkeypatch):
+    c, pid, pool, fpath = env
+    started = []
+    monkeypatch.setattr(animate, "START_JOB", lambda: started.append(1))
+    monkeypatch.setattr(studio, "MAX_CHAT_EDITS", 2)
+    base = f"/account/acc1/projects/{pid}/studio"
+    assert c.post(f"{base}/edits", json={"text": "darker"}).status_code == 409        # no video yet
+    with pool.connection() as conn:
+        rid = conn.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, status, video_path)"
+                           " VALUES (%s, 'acc1', 'uid1', 'styles/a.zip', 'done', 'remixes/uid1/animate/r.mp4') RETURNING render_id",
+                           (pid,)).fetchone()[0]
+        conn.commit()
+    c.put(base, json={"segments": [[0, 1], [2.5, 4]]})
+    assert c.post(f"{base}/edits", json={"text": "  "}).status_code == 400
+    out = c.post(f"{base}/edits", json={"text": "make the sky red", "at_sec": 1.5}).json()
+    assert started and out["edits_left"] == 1 and out["edits"][0]["status"] == "queued"
+    assert c.post(f"{base}/edits", json={"text": "again"}).status_code == 409         # one at a time
+    with pool.connection() as conn:
+        row = conn.execute("SELECT parent_id, at_sec, style_path FROM renders WHERE parent_id IS NOT NULL").fetchone()
+        assert str(row[0]) == str(rid) and abs(row[1] - 3.0) < 1e-6 and row[2] == "styles/a.zip"
+        # the job finished it: new video, same cuts on top
+        shutil.copy(fpath("remixes/uid1/animate/r.mp4"), fpath("remixes/uid1/animate/e.mp4"))
+        conn.execute("UPDATE renders SET status = 'done', video_path = 'remixes/uid1/animate/e.mp4', reply = 'Made it red',"
+                     " edit_segments = '[[0, 1], [2.5, 4]]', edited_path = 'remixes/uid1/animate/e-edit.mp4' WHERE parent_id IS NOT NULL")
+        conn.commit()
+    out = c.get(base).json()
+    assert out["original_url"].endswith("e.mp4?alt=media") and out["edits"][0]["reply"] == "Made it red"
+    # the Animate step still shows the first render
+    with pool.connection() as conn, conn.cursor() as cur:
+        assert str(animate._latest(cur, pid)[0]) == str(rid)
+    out = c.post(f"{base}/edits/undo").json()
+    assert out["render_id"] == str(rid) and out["edits"][0]["status"] == "undone" and out["segments"] == [[0, 1], [2.5, 4]]
+    assert c.post(f"{base}/edits/undo").status_code == 409
+    # undone still counts: 1 left of 2, then capped
+    assert c.post(f"{base}/edits", json={"text": "blue"}).json()["edits_left"] == 0
+    with pool.connection() as conn:
+        conn.execute("UPDATE renders SET status = 'failed' WHERE status = 'queued'")
+        conn.commit()
+    assert c.post(f"{base}/edits", json={"text": "green"}).status_code == 200        # failed ones don't count
+    with pool.connection() as conn:
+        conn.execute("UPDATE renders SET status = 'done' WHERE status = 'queued'")
+        conn.commit()
+    assert c.post(f"{base}/edits", json={"text": "pink"}).status_code == 429

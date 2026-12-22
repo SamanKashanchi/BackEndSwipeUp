@@ -8,6 +8,15 @@ to it. The Animate original is never changed, so Revert is always possible.
 GET    /account/{id}/projects/{pid}/studio    original + edited video, segments
 PUT    /account/{id}/projects/{pid}/studio    {segments: [[start, end], ...]}  save
 DELETE /account/{id}/projects/{pid}/studio    drop the edit, back to the original
+
+Chat edits (migration 0043): the user describes a change to the visuals or
+sound effects; we queue a render that starts from the current video's saved
+work files (animate/ job, parent_id set). When it is done it becomes the video
+Studio shows, with the same timeline cuts on top. Up to MAX_CHAT_EDITS per
+project; Undo marks the newest edit 'undone' so the one before shows again.
+
+POST   /account/{id}/projects/{pid}/studio/edits       {text, at_sec}  queue a chat edit
+POST   /account/{id}/projects/{pid}/studio/edits/undo  undo the newest finished edit
 """
 from __future__ import annotations
 
@@ -31,6 +40,8 @@ router = APIRouter()
 MAX_SEGMENTS = 100
 MIN_SEGMENT = 0.1      # seconds
 MIN_TOTAL = 1.0        # seconds
+MAX_CHAT_EDITS = int(os.getenv("STUDIO_MAX_CHAT_EDITS", "10"))
+MAX_EDIT_TEXT = 600
 
 
 def _download(path: str, dest: str) -> None:
@@ -109,11 +120,21 @@ def _done_render(cur, project_id: str):
     return cur.fetchone()
 
 
-def _out(r) -> dict:
+def _edits(cur, project_id: str) -> list[dict]:
+    cur.execute("SELECT render_id, instruction, at_sec, status, step, error, reply, created_at, finished_at FROM renders"
+                " WHERE project_id = %s AND parent_id IS NOT NULL ORDER BY created_at", (project_id,))
+    return [{"id": str(r[0]), "text": r[1], "at_sec": r[2], "status": r[3], "step": r[4], "error": r[5], "reply": r[6],
+             "created_at": r[7].isoformat(), "finished_at": r[8].isoformat() if r[8] else None} for r in cur.fetchall()]
+
+
+def _out(r, edits: list[dict] | None = None) -> dict:
+    edits = edits or []
+    chat = {"edits": edits, "edits_left": max(0, MAX_CHAT_EDITS - sum(e["status"] != "failed" for e in edits)),
+            "edits_max": MAX_CHAT_EDITS}
     if r is None:
-        return {"render_id": None, "original_url": None, "edited_url": None, "video_url": None, "segments": None}
+        return {"render_id": None, "original_url": None, "edited_url": None, "video_url": None, "segments": None, **chat}
     edited = animate._video_url(r[4])
-    return {
+    return {**chat,
         "render_id": str(r[0]),
         "original_url": animate._video_url(r[2]),
         "edited_url": edited,
@@ -128,7 +149,7 @@ def get_studio(account_id: str, project_id: str, uid: str = Depends(verify_id_to
     assert_account_owner(account_id, uid)
     with get_pool().connection() as conn, conn.cursor() as cur:
         animate._check_project(cur, account_id, project_id)
-        return _out(_done_render(cur, project_id))
+        return _out(_done_render(cur, project_id), _edits(cur, project_id))
 
 
 class EditBody(BaseModel):
@@ -164,8 +185,9 @@ def save_studio(account_id: str, project_id: str, body: EditBody, uid: str = Dep
             cur.execute("UPDATE renders SET edit_segments = %s, edited_path = %s, edited_at = NOW() WHERE render_id = %s",
                         (json.dumps(segments), path, rid))
             r = _done_render(cur, project_id)
+            edits = _edits(cur, project_id)
         conn.commit()
-    return _out(r)
+    return _out(r, edits)
 
 
 @router.delete("/account/{account_id}/projects/{project_id}/studio")
@@ -179,5 +201,84 @@ def revert_studio(account_id: str, project_id: str, uid: str = Depends(verify_id
                 cur.execute("UPDATE renders SET edit_segments = NULL, edited_path = NULL, edited_at = NULL WHERE render_id = %s", (r[0],))
                 DELETE(r[4])
                 r = _done_render(cur, project_id)
+            edits = _edits(cur, project_id)
         conn.commit()
-    return _out(r)
+    return _out(r, edits)
+
+
+def to_source_time(t: float, segments) -> float:
+    """Playhead on the cut timeline -> seconds of the uncut video."""
+    if not segments:
+        return max(0.0, t)
+    acc = 0.0
+    for s, e in segments:
+        if t <= acc + (e - s):
+            return s + max(0.0, t - acc)
+        acc += e - s
+    return segments[-1][1]
+
+
+class ChatBody(BaseModel):
+    text: str
+    at_sec: float | None = None
+
+
+@router.post("/account/{account_id}/projects/{project_id}/studio/edits")
+def chat_edit(account_id: str, project_id: str, body: ChatBody, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="say what to change")
+    if len(text) > MAX_EDIT_TEXT:
+        raise HTTPException(status_code=400, detail=f"keep it under {MAX_EDIT_TEXT} characters")
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            animate._check_project(cur, account_id, project_id)
+            r = _done_render(cur, project_id)
+            if r is None:
+                raise HTTPException(status_code=409, detail="no finished video to edit yet")
+            edits = _edits(cur, project_id)
+            if any(e["status"] in ("queued", "running") for e in edits):
+                raise HTTPException(status_code=409, detail="wait for the change you asked for to finish")
+            if sum(e["status"] != "failed" for e in edits) >= MAX_CHAT_EDITS:
+                raise HTTPException(status_code=429, detail=f"this video already used its {MAX_CHAT_EDITS} changes")
+            cur.execute("SELECT style_path FROM renders WHERE render_id = %s", (r[0],))
+            style_path = cur.fetchone()[0]
+            at = to_source_time(float(body.at_sec), r[3]) if body.at_sec is not None else None
+            cur.execute(
+                "INSERT INTO renders (project_id, account_id, user_id, style_path, step, parent_id, instruction, at_sec)"
+                " VALUES (%s, %s, %s, %s, 'Waiting to start', %s, %s, %s)",
+                (project_id, account_id, uid, style_path, r[0], text, at),
+            )
+            edits = _edits(cur, project_id)
+        conn.commit()
+    try:
+        animate.START_JOB()
+    except Exception as exc:  # the row stays queued; the next job run picks it up
+        log.error("animate job trigger failed for edit of %s: %s: %s", project_id, type(exc).__name__, exc)
+    return _out(r, edits)
+
+
+@router.post("/account/{account_id}/projects/{project_id}/studio/edits/undo")
+def undo_chat_edit(account_id: str, project_id: str, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            animate._check_project(cur, account_id, project_id)
+            r = _done_render(cur, project_id)
+            parent = None
+            if r is not None:
+                cur.execute("SELECT parent_id FROM renders WHERE render_id = %s", (r[0],))
+                parent = cur.fetchone()[0]
+            if parent is None:
+                raise HTTPException(status_code=409, detail="nothing to undo")
+            cur.execute("UPDATE renders SET status = 'undone' WHERE render_id = %s", (r[0],))
+            undone_segments = r[3]
+            prev = _done_render(cur, project_id)
+        conn.commit()
+    # keep the timeline cuts the user has now on the video that shows again
+    if prev is not None and (prev[3] or None) != (undone_segments or None):
+        if undone_segments:
+            return save_studio(account_id, project_id, EditBody(segments=undone_segments), uid)
+        return revert_studio(account_id, project_id, uid)
+    return get_studio(account_id, project_id, uid)
