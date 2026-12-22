@@ -47,8 +47,8 @@ BUCKET = os.getenv("VOICE_BUCKET", "reel-swipe-app.firebasestorage.app")
 MODEL = os.getenv("ANIMATE_MODEL", "claude-opus-5-5")
 MAX_MINUTES = float(os.getenv("ANIMATE_MAX_MINUTES", "50"))
 MAX_TURNS = int(os.getenv("ANIMATE_MAX_TURNS", "160"))
-PRICE_IN = float(os.getenv("ANIMATE_PRICE_IN", "5"))
-PRICE_OUT = float(os.getenv("ANIMATE_PRICE_OUT", "25"))
+PRICE_IN = float(os.getenv("ANIMATE_PRICE_IN", "4"))
+PRICE_OUT = float(os.getenv("ANIMATE_PRICE_OUT", "20"))
 WORK = Path(os.getenv("ANIMATE_WORK", "/work"))
 
 
@@ -303,7 +303,7 @@ def run_agent(conn, rid, skill_dir: Path, info: dict) -> str:
         u = msg.usage
         cin = (u.input_tokens or 0); cw = getattr(u, "cache_creation_input_tokens", 0) or 0; cr = getattr(u, "cache_read_input_tokens", 0) or 0
         usage["in"] += cin + cw + cr; usage["out"] += u.output_tokens or 0
-        usage["cost"] += (cin * PRICE_IN + cw * PRICE_IN * 1.25 + cr * PRICE_IN * 0.1 + (u.output_tokens or 0) * PRICE_OUT) / 1e6
+        usage["cost"] += (cin * PRICE_IN + cw * PRICE_IN * 1.25 + cr * PRICE_IN * 0.05 + (u.output_tokens or 0) * PRICE_OUT) / 1e6
         set_usage(conn, rid, usage)
         messages.append({"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in msg.content]})
         calls = [b for b in msg.content if b.type == "tool_use"]
