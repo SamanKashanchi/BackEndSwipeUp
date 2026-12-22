@@ -181,3 +181,51 @@ def test_render_end_to_end(tmp_path, monkeypatch):
     with conn.cursor() as cur:
         cur.execute("SELECT status, error, video_path FROM renders WHERE render_id = %s", (nid,))
         assert cur.fetchone() == ("failed", "That needs a new voiceover.", None)
+
+
+SHOT_CODE = """import sys
+def s_a(ctx, t):
+    return 1
+def s_b(ctx, t):
+    # the cake shot
+    return 2
+SHOTS = [(0.0, s_a), (1.0, s_b),
+         (1.5, s_a)]
+if __name__ == "__main__":
+    print(sys.argv)
+"""
+
+
+def test_find_shot_and_splice(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    monkeypatch.setattr(worker, "WORK", work)
+    (work / "skill/st").mkdir(parents=True)
+    (work / "skill/st/r121.py").write_text(SHOT_CODE)            # an example that ships with the skill
+    fresh = worker.skill_snapshot(work / "skill")
+    assert worker.find_shot(fresh, 1.2) is None                  # no video code yet
+    (work / "skill/st/r200.py").write_text(SHOT_CODE)            # the video's own code
+    shot = worker.find_shot(fresh, 1.2)
+    assert (shot["name"], shot["start"], shot["end"], shot["lines"]) == ("s_b", 1.0, 1.5, (4, 6))
+    assert "the cake shot" in shot["source"] and "sys.argv" in shot["main"]
+    assert worker.find_shot(fresh, 9)["end"] is None
+    block = worker.shot_block(shot, 30)
+    assert "frames 30 to 44" in block and "splice.sh THAT_FOLDER 30 44" in block
+    # splice: 2 s red video, frames 30-44 replaced by blue
+    (work / "prev").mkdir()
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=108x192:r=30:d=2", "-f", "lavfi", "-i", "sine=d=2",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(work / "prev/final.mp4")], check=True)
+    fr = work / "fr"; fr.mkdir()
+    for i in range(30, 45):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=108x192", "-frames:v", "1", str(fr / f"{i:05d}.jpg")], check=True)
+    script = (work / "splice.sh"); script.write_text(worker.SPLICE_SH.replace("/work/", f"{work}/"))
+    out = subprocess.run(["sh", str(script), str(fr), "30", "44"], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(work / "output/final.mp4")],
+                               capture_output=True, text=True).stdout)
+    assert 1.9 < dur < 2.15
+    from PIL import Image
+    for t, blue in ((0.5, False), (1.2, True), (1.8, False)):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(t), "-i", str(work / "output/final.mp4"), "-frames:v", "1", str(tmp_path / "s.png")], check=True)
+        r, g, b = Image.open(tmp_path / "s.png").convert("RGB").getpixel((50, 90))
+        assert (b > r) == blue, (t, r, g, b)
+    assert worker.video_fps(work / "prev/final.mp4") == 30
