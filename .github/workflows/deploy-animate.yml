@@ -63,3 +63,18 @@ jobs:
             --cpu 4 --memory 8Gi --task-timeout 3600 --max-retries 0 --tasks 1 \
             --env-vars-file "$RUNNER_TEMP/env.yaml" ${SECRETS:+--set-secrets "$SECRETS"} --quiet
           rm -f "$RUNNER_TEMP/env.yaml"
+
+      # swipeup-api starts this job when someone presses Animate, so its
+      # service account needs run.invoker on the job.
+      - name: Let swipeup-api start the job
+        run: |
+          SA=$(gcloud run services describe swipeup-api --region "$REGION" --project "$PROJECT" --format='value(spec.template.spec.serviceAccountName)')
+          [ -n "$SA" ] || SA="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')-compute@developer.gserviceaccount.com"
+          echo "swipeup-api runs as $SA"
+          gcloud run jobs add-iam-policy-binding "$JOB" --region "$REGION" --project "$PROJECT" \
+            --member "serviceAccount:$SA" --role roles/run.invoker --quiet
+
+      # Pick up renders that were queued while the job could not be started.
+      - name: Run queued renders
+        run: |
+          gcloud run jobs execute "$JOB" --region "$REGION" --project "$PROJECT" --async --quiet
