@@ -1,0 +1,293 @@
+"""Animation styles (uploaded skills) + the Animate step (SwipeUp Animation). Migration 0040.
+
+A channel uploads ONE animation skill: a zip whose folder has a SKILL.md
+(Claude skill format), e.g. Anmol's "unstuckstick-animation". The app uploads
+the zip with the Firebase SDK to users/{uid}/styles/{account_id}.zip (the
+storage rules let a user write there), then calls PUT /account/{id}/style.
+We check the zip, move it to styles/{account_id}/… (no client can read that
+path) and delete the user's copy.
+
+Animate = one render of a Studio project: the animate Cloud Run Job (folder
+animate/ in this repo) claims queued renders, gives Claude the skill, the
+script and the voiceover (with word timings) and stores the MP4. The project
+then shows under Library → Exported.
+
+GET    /account/{id}/style                             the channel's style or null
+PUT    /account/{id}/style       {path}                take in an uploaded zip
+DELETE /account/{id}/style
+POST   /account/{id}/projects/{pid}/animate            queue a render
+GET    /account/{id}/projects/{pid}/animate            latest render (status, step, video_url)
+
+Env: ANIMATE_JOB_NAME (default animate), ANIMATE_DAILY_RUNS (default 10 per user),
+VOICE_BUCKET (shared with voice.py).
+"""
+from __future__ import annotations
+
+import io
+import logging
+import os
+import re
+import uuid
+import zipfile
+from typing import Callable
+from urllib.parse import quote
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+from auth import assert_account_owner, verify_id_token
+from db import get_pool
+
+log = logging.getLogger("swipeup.animate")
+router = APIRouter()
+
+BUCKET = os.getenv("VOICE_BUCKET", "reel-swipe-app.firebasestorage.app")
+DAILY_RUNS = int(os.getenv("ANIMATE_DAILY_RUNS", "10"))
+MAX_ZIP_BYTES = 200 * 1024 * 1024
+MAX_UNZIPPED_BYTES = 600 * 1024 * 1024
+MAX_FILES = 3000
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+# ── storage (swapped out in tests) ───────────────────────────────────────────
+
+_bucket = None
+
+
+def _gcs_bucket():
+    global _bucket
+    if _bucket is None:
+        from google.cloud import storage
+        _bucket = storage.Client().bucket(BUCKET)
+    return _bucket
+
+
+def _gcs_get(path: str) -> bytes:
+    return _gcs_bucket().blob(path).download_as_bytes()
+
+
+def _gcs_put(path: str, data: bytes) -> None:
+    _gcs_bucket().blob(path).upload_from_string(data, content_type="application/zip")
+
+
+def _gcs_delete(path: str) -> None:
+    try:
+        _gcs_bucket().blob(path).delete()
+    except Exception as exc:  # best effort
+        log.info("animate: could not delete %s: %s", path, exc)
+
+
+GET: Callable = _gcs_get
+PUT: Callable = _gcs_put
+DELETE: Callable = _gcs_delete
+
+
+# ── job trigger (same pattern as refresh_trigger.py) ─────────────────────────
+
+_creds = None
+
+
+def _access_token() -> str:
+    global _creds
+    import google.auth
+    import google.auth.transport.requests
+    if _creds is None:
+        _creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    if not _creds.valid:
+        _creds.refresh(google.auth.transport.requests.Request())
+    return _creds.token
+
+
+def _start_job() -> None:
+    project = os.environ.get("ANIMATE_JOB_PROJECT", "reel-swipe-app")
+    region = os.environ.get("ANIMATE_JOB_REGION", "us-central1")
+    job = os.environ.get("ANIMATE_JOB_NAME", "animate")
+    url = f"https://run.googleapis.com/v2/projects/{project}/locations/{region}/jobs/{job}:run"
+    r = httpx.post(url, headers={"Authorization": f"Bearer {_access_token()}"}, json={}, timeout=8)
+    r.raise_for_status()
+
+
+START_JOB: Callable = _start_job
+
+
+# ── zip check ────────────────────────────────────────────────────────────────
+
+def _frontmatter(md: str) -> dict:
+    out = {}
+    m = re.match(r"\s*---\s*\n(.*?)\n---", md, re.S)
+    if m:
+        for ln in m.group(1).splitlines():
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                out[k.strip().lower()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def inspect_skill_zip(data: bytes, fallback_name: str = "My style") -> dict:
+    """Check an uploaded skill zip. → {name, description, file_count, size}.
+    Raises HTTPException(400) with a message the app can show."""
+    if len(data) > MAX_ZIP_BYTES:
+        raise HTTPException(status_code=400, detail="the zip is too big (max 200 MB)")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=400, detail="that file is not a zip")
+    infos = [i for i in zf.infolist() if not i.is_dir() and not i.filename.startswith("__MACOSX/")]
+    if not infos:
+        raise HTTPException(status_code=400, detail="the zip is empty")
+    if len(infos) > MAX_FILES:
+        raise HTTPException(status_code=400, detail="the zip has too many files")
+    total = 0
+    for i in infos:
+        n = i.filename
+        if n.startswith("/") or "\\" in n or any(p == ".." for p in n.split("/")):
+            raise HTTPException(status_code=400, detail="the zip has unsafe file paths")
+        total += i.file_size
+    if total > MAX_UNZIPPED_BYTES:
+        raise HTTPException(status_code=400, detail="the skill is too big unzipped (max 600 MB)")
+    skill = sorted((i for i in infos if i.filename.split("/")[-1] == "SKILL.md"), key=lambda i: i.filename.count("/"))
+    if not skill or skill[0].filename.count("/") > 1:
+        raise HTTPException(status_code=400, detail="no SKILL.md found: zip the skill folder that has SKILL.md in it")
+    meta = _frontmatter(zf.read(skill[0]).decode("utf-8", "replace"))
+    return {"name": (meta.get("name") or fallback_name)[:80], "description": (meta.get("description") or "")[:500],
+            "file_count": len(infos), "size": total}
+
+
+# ── routes ───────────────────────────────────────────────────────────────────
+
+class StyleBody(BaseModel):
+    path: str
+
+
+def _style_out(r) -> dict | None:
+    if r is None:
+        return None
+    return {"name": r[0], "description": r[1], "file_count": r[2], "size_bytes": r[3], "uploaded_at": r[4].isoformat()}
+
+
+@router.get("/account/{account_id}/style")
+def get_style(account_id: str, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT name, description, file_count, size_bytes, created_at FROM animation_styles WHERE account_id = %s",
+                    (account_id,))
+        return {"style": _style_out(cur.fetchone())}
+
+
+@router.put("/account/{account_id}/style")
+def put_style(account_id: str, body: StyleBody, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    expected = f"users/{uid}/styles/{account_id}.zip"
+    if body.path != expected:
+        raise HTTPException(status_code=400, detail="upload the zip to " + expected)
+    try:
+        data = GET(body.path)
+    except Exception as exc:
+        log.warning("style upload %s: %s", body.path, exc)
+        raise HTTPException(status_code=404, detail="uploaded zip not found, try again")
+    info = inspect_skill_zip(data)
+    new_path = f"styles/{account_id}/{uuid.uuid4()}.zip"
+    PUT(new_path, data)
+    DELETE(body.path)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT storage_path FROM animation_styles WHERE account_id = %s", (account_id,))
+            old = cur.fetchone()
+            cur.execute(
+                "INSERT INTO animation_styles (account_id, user_id, name, description, storage_path, file_count, size_bytes)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (account_id) DO UPDATE SET user_id = EXCLUDED.user_id, name = EXCLUDED.name,"
+                "  description = EXCLUDED.description, storage_path = EXCLUDED.storage_path,"
+                "  file_count = EXCLUDED.file_count, size_bytes = EXCLUDED.size_bytes, created_at = NOW()"
+                " RETURNING name, description, file_count, size_bytes, created_at",
+                (account_id, uid, info["name"], info["description"], new_path, info["file_count"], info["size"]),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    # old zips stay: past renders point at them (renders.style_path)
+    log.info("style %s uploaded for %s (%d files, old=%s)", info["name"], account_id, info["file_count"], bool(old))
+    return {"style": _style_out(row)}
+
+
+@router.delete("/account/{account_id}/style")
+def delete_style(account_id: str, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM animation_styles WHERE account_id = %s", (account_id,))
+        conn.commit()
+    return {"style": None}
+
+
+def _video_url(path: str | None) -> str | None:
+    if not path:
+        return None
+    return f"https://firebasestorage.googleapis.com/v0/b/{BUCKET}/o/{quote(path, safe='')}?alt=media"
+
+
+def _render_out(r) -> dict | None:
+    if r is None:
+        return None
+    return {"render_id": str(r[0]), "status": r[1], "step": r[2], "video_url": _video_url(r[3]), "error": r[4],
+            "created_at": r[5].isoformat(), "finished_at": r[6].isoformat() if r[6] else None}
+
+
+def _latest(cur, project_id: str):
+    cur.execute("SELECT render_id, status, step, video_path, error, created_at, finished_at FROM renders"
+                " WHERE project_id = %s ORDER BY created_at DESC LIMIT 1", (project_id,))
+    return cur.fetchone()
+
+
+def _check_project(cur, account_id: str, project_id: str) -> None:
+    if not _UUID.fullmatch(project_id or ""):
+        raise HTTPException(status_code=404, detail="project not found")
+    cur.execute("SELECT 1 FROM projects WHERE project_id = %s AND account_id = %s", (project_id, account_id))
+    if cur.fetchone() is None:
+        raise HTTPException(status_code=404, detail="project not found")
+
+
+@router.get("/account/{account_id}/projects/{project_id}/animate")
+def get_animate(account_id: str, project_id: str, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        _check_project(cur, account_id, project_id)
+        cur.execute("SELECT name FROM animation_styles WHERE account_id = %s", (account_id,))
+        st = cur.fetchone()
+        return {"style": st[0] if st else None, "render": _render_out(_latest(cur, project_id))}
+
+
+@router.post("/account/{account_id}/projects/{project_id}/animate")
+def start_animate(account_id: str, project_id: str, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    import voice  # the voiceover state lives there
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            _check_project(cur, account_id, project_id)
+            cur.execute("SELECT storage_path FROM animation_styles WHERE account_id = %s", (account_id,))
+            st = cur.fetchone()
+            if st is None:
+                raise HTTPException(status_code=409, detail="upload your animation skill first")
+            vo = voice._voiceover_out(cur, account_id, project_id)
+            if not vo["complete"]:
+                raise HTTPException(status_code=409, detail="finish the voiceover first")
+            last = _latest(cur, project_id)
+            if last is not None and last[1] in ("queued", "running"):
+                return {"render": _render_out(last)}
+            cur.execute("SELECT COUNT(*) FROM renders WHERE user_id = %s AND created_at > NOW() - INTERVAL '1 day'", (uid,))
+            if cur.fetchone()[0] >= DAILY_RUNS:
+                raise HTTPException(status_code=429, detail=f"daily limit reached ({DAILY_RUNS} videos a day)")
+            cur.execute(
+                "INSERT INTO renders (project_id, account_id, user_id, style_path, step) VALUES (%s, %s, %s, %s, 'Waiting to start')"
+                " RETURNING render_id, status, step, video_path, error, created_at, finished_at",
+                (project_id, account_id, uid, st[0]),
+            )
+            row = cur.fetchone()
+            cur.execute("UPDATE projects SET status = 'visuals', updated_at = NOW() WHERE project_id = %s AND status IN ('script', 'voice')",
+                        (project_id,))
+        conn.commit()
+    try:
+        START_JOB()
+    except Exception as exc:  # the row stays queued; the next job run picks it up
+        log.error("animate job trigger failed for %s: %s: %s", project_id, type(exc).__name__, exc)
+    return {"render": _render_out(row)}

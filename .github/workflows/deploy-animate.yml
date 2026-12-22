@@ -1,0 +1,65 @@
+# Deploys the animate Cloud Run Job (animate/) on every push to main that touches it.
+# Keyless auth (Workload Identity Federation) like deploy-api.yml.
+# DATABASE_URL and ANTHROPIC_API_KEY are copied from the swipeup-api service's
+# env at deploy time (masked in the log), so there is one place to change them.
+name: Deploy animate job
+
+on:
+  push:
+    branches: [main]
+    paths: ["animate/**", ".github/workflows/deploy-animate.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-animate
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  PROJECT: reel-swipe-app
+  REGION: us-central1
+  JOB: animate
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/1023666874527/locations/global/workloadIdentityPools/github/providers/github
+          service_account: github-deployer@reel-swipe-app.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Read keys from swipeup-api
+        run: |
+          gcloud run services describe swipeup-api --region "$REGION" --project "$PROJECT" --format=json \
+            | jq '.spec.template.spec.containers[0].env // []' > "$RUNNER_TEMP/apienv.json"
+          : > "$RUNNER_TEMP/env.yaml"; SECRETS=""
+          for NAME in DATABASE_URL ANTHROPIC_API_KEY; do
+            VAL=$(jq -r --arg n "$NAME" '.[] | select(.name==$n) | .value // empty' "$RUNNER_TEMP/apienv.json")
+            REF=$(jq -r --arg n "$NAME" '.[] | select(.name==$n) | .valueFrom.secretKeyRef | select(.!=null) | "\(.name):\(.key)"' "$RUNNER_TEMP/apienv.json")
+            if [ -n "$VAL" ]; then
+              echo "::add-mask::$VAL"; printf '%s: "%s"\n' "$NAME" "$VAL" >> "$RUNNER_TEMP/env.yaml"
+            elif [ -n "$REF" ]; then
+              SECRETS="${SECRETS:+$SECRETS,}$NAME=$REF"
+            else
+              echo "$NAME not found on swipeup-api"; exit 1
+            fi
+          done
+          rm -f "$RUNNER_TEMP/apienv.json"
+          [ -s "$RUNNER_TEMP/env.yaml" ] || echo 'ANIMATE_MODEL: "claude-opus-5-5"' >> "$RUNNER_TEMP/env.yaml"
+          echo "SECRETS=$SECRETS" >> "$GITHUB_ENV"
+
+      - name: Deploy job
+        run: |
+          gcloud run jobs deploy "$JOB" --source animate \
+            --region "$REGION" --project "$PROJECT" \
+            --cpu 4 --memory 8Gi --task-timeout 3600 --max-retries 0 --tasks 1 \
+            --env-vars-file "$RUNNER_TEMP/env.yaml" ${SECRETS:+--set-secrets "$SECRETS"} --quiet
+          rm -f "$RUNNER_TEMP/env.yaml"

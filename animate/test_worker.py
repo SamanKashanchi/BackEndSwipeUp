@@ -1,0 +1,124 @@
+"""animate job end to end with a scripted fake Claude, fake bucket (local folder),
+real Postgres (LIBRARY_TEST_DSN, migrations 0038-0040) and real ffmpeg."""
+import io
+import json
+import os
+import shutil
+import subprocess
+import types
+import zipfile
+from pathlib import Path
+
+import pytest
+
+import worker
+
+DSN = os.getenv("LIBRARY_TEST_DSN")
+pytestmark = pytest.mark.skipif(not DSN or not shutil.which("ffmpeg"), reason="needs LIBRARY_TEST_DSN and ffmpeg")
+
+
+def test_words_from_alignment():
+    text = "Hi there, you."
+    al = {"characters": list(text), "character_start_times_seconds": [i * 0.1 for i in range(len(text))],
+          "character_end_times_seconds": [i * 0.1 + 0.1 for i in range(len(text))]}
+    w = worker.words_from_alignment(al, 2.0)
+    assert [x[2] for x in w] == ["Hi", "there,", "you."] and w[0][0] == 2.0 and w[1][0] == 2.3
+
+
+class FakeBlob:
+    def __init__(self, root, name): self.p = Path(root) / name
+    def download_as_bytes(self): return self.p.read_bytes()
+    def download_to_filename(self, f): shutil.copy(self.p, f)
+    def upload_from_filename(self, f, content_type=None): self.p.parent.mkdir(parents=True, exist_ok=True); shutil.copy(f, self.p)
+    def upload_from_string(self, d, content_type=None): self.p.parent.mkdir(parents=True, exist_ok=True); self.p.write_bytes(d)
+
+
+class FakeBucket:
+    def __init__(self, root): self.root = root
+    def blob(self, n): return FakeBlob(self.root, n)
+
+
+def _block(**kw):
+    o = types.SimpleNamespace(**kw)
+    o.model_dump = lambda exclude_none=True: {k: v for k, v in kw.items()}
+    return o
+
+
+SCRIPT = [
+    [("read_file", {"path": "/work/skill/SKILL.md"})],
+    [("progress", {"note": "Rendering"}),
+     ("bash", {"command": "env | grep -c DATABASE_URL; ffmpeg -v error -y -f lavfi -i color=c=orange:s=1080x1920:d=2 -i input/voice.wav "
+                          "-c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output/final.mp4 && ffmpeg -v error -y -ss 0.5 -i output/final.mp4 -frames:v 1 output/still.jpg; "
+                          "python3 -c \"import json;print(len(json.load(open('input/words.json'))))\""})],
+    [("view_image", {"path": "output/still.jpg"}), ("write_file", {"path": "r001.py", "content": "print('shots')"})],
+    [("done", {"summary": "made it"})],
+]
+
+
+class FakeClient:
+    def __init__(self):
+        self.turn = 0; self.seen = []
+        self.messages = types.SimpleNamespace(stream=self._stream)
+
+    def _stream(self, **kw):
+        self.seen.append(kw["messages"][-1]["content"])
+        calls = SCRIPT[self.turn]; self.turn += 1
+        content = [_block(type="tool_use", id=f"t{self.turn}_{i}", name=n, input=a) for i, (n, a) in enumerate(calls)]
+        msg = types.SimpleNamespace(content=content, usage=types.SimpleNamespace(input_tokens=1000, output_tokens=500,
+                                                                                 cache_creation_input_tokens=0, cache_read_input_tokens=0))
+        class S:
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def get_final_message(s): return msg
+        return S()
+
+
+def test_render_end_to_end(tmp_path, monkeypatch):
+    root = tmp_path / "bucket"; work = tmp_path / "work"
+    monkeypatch.setattr(worker, "WORK", work)
+    monkeypatch.setattr(worker, "_bucket", lambda: FakeBucket(root))
+    fake = FakeClient()
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: fake)
+    monkeypatch.setenv("DATABASE_URL", DSN)
+    # the skill zip + two voice lines with ElevenLabs-style alignment
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("mystyle/SKILL.md", "---\nname: test\n---\nMake a video.")
+    (root / "styles/acc1").mkdir(parents=True); (root / "styles/acc1/s.zip").write_bytes(buf.getvalue())
+    texts = ["In 1916, a tree.", "It watched them."]
+    (root / "voice").mkdir()
+    for i, t in enumerate(texts):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=300:d=1.5", "-ar", "44100", str(root / f"voice/{i}.mp3")], check=True)
+    conn = worker.db()
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM projects")
+        cur.execute("INSERT INTO projects (account_id, user_id, video_id, status) VALUES ('acc1','uid1','v1','visuals') RETURNING project_id")
+        pid = cur.fetchone()[0]
+        cur.execute("INSERT INTO scripts (project_id, beats) VALUES (%s, %s)", (pid, json.dumps([{"label": "a", "text": t} for t in texts])))
+        for i, t in enumerate(texts):
+            al = {"characters": list(t), "character_start_times_seconds": [k * 0.05 for k in range(len(t))],
+                  "character_end_times_seconds": [k * 0.05 + 0.05 for k in range(len(t))]}
+            cur.execute("INSERT INTO voiceover_lines (project_id, beat_index, text, voice_id, speed, model, storage_path, alignment)"
+                        " VALUES (%s, %s, %s, 'calm_narrator', 1, 'm', %s, %s)", (pid, i, t, f"voice/{i}.mp3", json.dumps(al)))
+        cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path) VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip') RETURNING render_id", (pid,))
+        rid = cur.fetchone()[0]
+
+    assert worker.main() == 0
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT status, step, video_path, error, input_tokens, cost_usd FROM renders WHERE render_id = %s", (rid,))
+        st, step, path, err, tin, cost = cur.fetchone()
+        cur.execute("SELECT status FROM projects WHERE project_id = %s", (pid,))
+        assert cur.fetchone()[0] == "exported"
+    assert (st, step, err) == ("done", "Done", None) and tin == 4000 and float(cost) > 0
+    assert (root / path).stat().st_size > 10000 and path == f"remixes/uid1/animate/{rid}.mp4"
+    work_zip = zipfile.ZipFile(root / f"renders/{rid}/work.zip").namelist()
+    assert "r001.py" in work_zip and "input/words.json" in work_zip
+    words = json.loads((work / "input/words.json").read_text())
+    assert words[0][2] == "in" and words[3][2] == "tree" and words[4][0] >= 1.5   # 2nd line shifted by the 1st line's length
+    bash_out = fake.seen[2][-1]["content"]
+    assert bash_out.startswith("0") and "[exit 0]" in bash_out              # the agent's shell has no DATABASE_URL
+    assert fake.seen[3][0]["content"][0]["type"] == "image"                 # view_image sends the picture back
+
+    # nothing queued → clean exit
+    assert worker.main() == 0
