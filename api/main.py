@@ -47,6 +47,7 @@ from script import router as script_router
 from library import router as library_router
 from voice import router as voice_router
 from animate import router as animate_router
+from studio import router as studio_router
 from video_insight import router as video_insight_router
 import refresh_trigger
 
@@ -150,6 +151,8 @@ app.include_router(library_router)
 app.include_router(voice_router)
 # Animation styles (uploaded skills) + Animate step: animate.py, job in animate/
 app.include_router(animate_router)
+# Studio editor: timeline cuts saved on top of the Animate video (studio.py)
+app.include_router(studio_router)
 # Library side panel: stats + transcript summary for a saved video
 app.include_router(video_insight_router)
 
