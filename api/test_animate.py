@@ -73,12 +73,15 @@ def env(monkeypatch):
     monkeypatch.setattr(animate, "PUT", lambda p, d: store.__setitem__(p, d))
     monkeypatch.setattr(animate, "DELETE", lambda p: store.pop(p, None))
     monkeypatch.setattr(animate, "START_JOB", lambda: started.append(1))
+    monkeypatch.setattr(animate, "EMAIL", lambda uid: "maker@example.com")
     app = FastAPI()
     app.include_router(animate.router)
     app.dependency_overrides[verify_id_token] = lambda: "uid1"
     with pool.connection() as conn:
         conn.execute("DELETE FROM projects")
         conn.execute("DELETE FROM animation_styles")
+        conn.execute("DELETE FROM animate_access")
+        conn.execute("INSERT INTO animate_access (who) VALUES ('MAKER@example.com')")
         pid = conn.execute("INSERT INTO projects (account_id, user_id, video_id, status) VALUES ('acc1', 'uid1', 'v1', 'voice')"
                            " RETURNING project_id").fetchone()[0]
         conn.execute("INSERT INTO scripts (project_id, beats) VALUES (%s, %s)", (pid, json.dumps(BEATS)))
@@ -137,3 +140,17 @@ def test_animate_queues_once_and_reports(env):
     assert out["style"] == "unstuckstick-animation" and out["render"]["status"] == "done"
     assert out["render"]["video_url"].endswith("/o/remixes%2Fuid1%2Fanimate%2Fx.mp4?alt=media")
     assert c.get("/account/acc1/projects/00000000-0000-0000-0000-000000000000/animate").status_code == 404
+
+
+def test_only_listed_people(env):
+    c, pid, store, started, pool = env
+    with pool.connection() as conn:
+        conn.execute("DELETE FROM animate_access")
+        conn.commit()
+    store["users/uid1/styles/acc1.zip"] = _zip({"SKILL.md": SKILL})
+    assert c.put("/account/acc1/style", json={"path": "users/uid1/styles/acc1.zip"}).status_code == 403
+    assert c.post(f"/account/acc1/projects/{pid}/animate").status_code == 403
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO animate_access (who) VALUES ('uid1')")
+        conn.commit()
+    assert c.put("/account/acc1/style", json={"path": "users/uid1/styles/acc1.zip"}).status_code == 200

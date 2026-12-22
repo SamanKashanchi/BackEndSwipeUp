@@ -154,6 +154,36 @@ def inspect_skill_zip(data: bytes, fallback_name: str = "My style") -> dict:
             "file_count": len(infos), "size": total}
 
 
+# ── access (migration 0041) ──────────────────────────────────────────────────
+# A skill is code the animate job runs. Until that runs in a real sandbox, only
+# people listed in animate_access (Firebase UID or email) may upload or animate.
+
+def _email(uid: str) -> str:
+    try:
+        from firebase_admin import auth as firebase_auth
+        return (firebase_auth.get_user(uid).email or "").strip().lower()
+    except Exception as exc:  # unknown user / no Firebase in tests
+        log.info("animate: no email for %s: %s", uid, exc)
+        return ""
+
+
+EMAIL: Callable = _email
+
+
+def has_access(cur, uid: str) -> bool:
+    cur.execute("SELECT 1 FROM animate_access WHERE who = %s", (uid,))
+    if cur.fetchone():
+        return True
+    email = EMAIL(uid)
+    if not email:
+        return False
+    cur.execute("SELECT 1 FROM animate_access WHERE lower(who) = %s", (email,))
+    return cur.fetchone() is not None
+
+
+NO_ACCESS = "Your own animation skill isn't open for your account yet. Ask us to turn it on."
+
+
 # ── routes ───────────────────────────────────────────────────────────────────
 
 class StyleBody(BaseModel):
@@ -178,6 +208,9 @@ def get_style(account_id: str, uid: str = Depends(verify_id_token)) -> dict:
 @router.put("/account/{account_id}/style")
 def put_style(account_id: str, body: StyleBody, uid: str = Depends(verify_id_token)) -> dict:
     assert_account_owner(account_id, uid)
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        if not has_access(cur, uid):
+            raise HTTPException(status_code=403, detail=NO_ACCESS)
     expected = f"users/{uid}/styles/{account_id}.zip"
     if body.path != expected:
         raise HTTPException(status_code=400, detail="upload the zip to " + expected)
@@ -264,6 +297,8 @@ def start_animate(account_id: str, project_id: str, uid: str = Depends(verify_id
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             _check_project(cur, account_id, project_id)
+            if not has_access(cur, uid):
+                raise HTTPException(status_code=403, detail=NO_ACCESS)
             cur.execute("SELECT storage_path FROM animation_styles WHERE account_id = %s", (account_id,))
             st = cur.fetchone()
             if st is None:

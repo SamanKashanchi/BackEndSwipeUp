@@ -15,7 +15,10 @@ Steps:
     rule as Remixer exports), keep the work files (renders/{render_id}/work.zip,
     private), mark the render done and the project exported.
 
-The agent's shell runs WITHOUT this job's env (no DATABASE_URL, no API key).
+The agent's shell runs WITHOUT this job's env and as an unprivileged user (uid 10001),
+so it can't read DATABASE_URL / the API key from /proc either. NOT a full sandbox:
+it still has network (incl. the metadata server). Who may run skills is limited by
+animate_access (migration 0041) until the job gets its own locked-down sandbox.
 
 Env: DATABASE_URL, ANTHROPIC_API_KEY (required); ANIMATE_MODEL (default claude-opus-5-5),
 VOICE_BUCKET, ANIMATE_MAX_MINUTES (default 50), ANIMATE_MAX_TURNS (default 160),
@@ -230,6 +233,28 @@ def _abs(p: str) -> Path:
     return q if q.is_absolute() else WORK / q
 
 
+SKILL_UID = int(os.getenv("ANIMATE_SKILL_UID", "10001"))   # unprivileged user for the agent's shell
+
+
+def _as_skill_user() -> dict:
+    """subprocess kwargs that drop to the skill user when we are root (in the job).
+    Then the shell can't read this process's env via /proc (DATABASE_URL, API key)."""
+    if os.geteuid() != 0:
+        return {}
+    return {"user": SKILL_UID, "group": SKILL_UID, "extra_groups": []}
+
+
+def _give(path: Path) -> None:
+    """Hand files we created to the skill user so its shell can change them."""
+    if os.geteuid() != 0:
+        return
+    for p in [path, *path.rglob("*")] if path.is_dir() else [path]:
+        try:
+            os.chown(p, SKILL_UID, SKILL_UID)
+        except OSError:
+            pass
+
+
 def _clean_env() -> dict:
     home = WORK / "home"
     home.mkdir(parents=True, exist_ok=True)
@@ -242,13 +267,14 @@ def run_tool(name: str, args: dict, ctx: dict):
         to = max(5, min(int(args.get("timeout") or 600), 1800))
         (WORK / "tmp").mkdir(exist_ok=True)
         try:
-            r = subprocess.run(["bash", "-c", args["command"]], cwd=WORK, env=_clean_env(), capture_output=True, text=True, timeout=to)
+            r = subprocess.run(["bash", "-c", args["command"]], cwd=WORK, env=_clean_env(), capture_output=True, text=True, timeout=to,
+                               **_as_skill_user())
             out = (r.stdout or "") + (("\n[stderr]\n" + r.stderr) if r.stderr else "")
             return _clip(out.strip() or "(no output)") + f"\n[exit {r.returncode}]"
         except subprocess.TimeoutExpired as e:
             return _clip(str(e.stdout or "")) + f"\n[timed out after {to}s]"
     if name == "write_file":
-        p = _abs(args["path"]); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(args["content"])
+        p = _abs(args["path"]); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(args["content"]); _give(p.parent)
         return f"wrote {p} ({len(args['content'])} chars)"
     if name == "edit_file":
         p = _abs(args["path"]); s = p.read_text()
@@ -368,6 +394,7 @@ def main() -> int:
         skill_dir = safe_extract(_bucket().blob(style_path).download_as_bytes(), WORK / "skill")
         set_step(conn, rid, "Preparing the voiceover")
         info = build_inputs(conn, project_id, WORK / "input")
+        _clean_env(); (WORK / "tmp").mkdir(exist_ok=True); _give(WORK)
         set_step(conn, rid, "Reading your skill")
         summary = run_agent(conn, rid, skill_dir, info)
         set_step(conn, rid, "Uploading the video")
