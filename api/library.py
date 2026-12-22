@@ -169,7 +169,9 @@ _PROJECT_SQL = (
     "SELECT p.project_id, p.account_id, p.video_id, p.status, p.created_at, p.updated_at,"
     "       s.emotion, s.hook_type, s.hook_line, s.structure, s.length_sec, s.beats,"
     "       s.word_count, s.different_pct,"
-    "       v.platform, c.handle, v.display_url, v.caption, v.public_url"
+    "       v.platform, c.handle, v.display_url, v.caption, v.public_url,"
+    "       (SELECT COALESCE(r.edited_path, r.video_path) FROM renders r WHERE r.project_id = p.project_id"
+    "          AND r.status = 'done' AND r.video_path IS NOT NULL ORDER BY r.created_at DESC LIMIT 1) AS animated"
     "  FROM projects p"
     "  LEFT JOIN scripts s ON s.project_id = p.project_id"
     "  JOIN videos v ON v.video_id = p.video_id"
@@ -188,7 +190,16 @@ def _project_row(r) -> dict:
         "project_id": str(r[0]), "account_id": r[1], "video_id": r[2], "status": r[3],
         "created_at": _iso(r[4]), "updated_at": _iso(r[5]), "script": script,
         "video": {"platform": r[14], "handle": r[15], "thumbnail": r[16], "caption": r[17] or "", "url": r[18]},
+        # the finished animated video (Studio edit if saved, else the Animate original)
+        "animated_url": _animated_url(r[19]),
     }
+
+
+def _animated_url(path):
+    if not path:
+        return None
+    from animate import _video_url  # same Firebase Storage URL format
+    return _video_url(path)
 
 
 class ScriptBody(BaseModel):
