@@ -56,13 +56,14 @@ SCRIPT = [
 
 
 class FakeClient:
-    def __init__(self):
-        self.turn = 0; self.seen = []
+    def __init__(self, script=None):
+        self.script = script or SCRIPT
+        self.turn = 0; self.seen = []; self.system = []
         self.messages = types.SimpleNamespace(stream=self._stream)
 
     def _stream(self, **kw):
-        self.seen.append(kw["messages"][-1]["content"])
-        calls = SCRIPT[self.turn]; self.turn += 1
+        self.seen.append(kw["messages"][-1]["content"]); self.system.append(kw["system"][0]["text"])
+        calls = self.script[self.turn]; self.turn += 1
         content = [_block(type="tool_use", id=f"t{self.turn}_{i}", name=n, input=a) for i, (n, a) in enumerate(calls)]
         msg = types.SimpleNamespace(content=content, usage=types.SimpleNamespace(input_tokens=1000, output_tokens=500,
                                                                                  cache_creation_input_tokens=0, cache_read_input_tokens=0))
@@ -122,3 +123,45 @@ def test_render_end_to_end(tmp_path, monkeypatch):
 
     # nothing queued → clean exit
     assert worker.main() == 0
+
+
+    # ── chat edit: restores r001.py, re-renders, keeps the parent's cuts ──
+    with conn.cursor() as cur:
+        cur.execute("UPDATE renders SET edit_segments = '[[0, 1], [2, 3]]' WHERE render_id = %s", (rid,))
+        cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, parent_id, instruction, at_sec)"
+                    " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', %s, 'make it blue', 1.6) RETURNING render_id", (pid, rid))
+        eid = cur.fetchone()[0]
+    edit = FakeClient([
+        [("read_file", {"path": "r001.py"})],
+        [("done", {"summary": "too early"})],
+        [("bash", {"command": "ffmpeg -v error -y -f lavfi -i color=c=blue:s=1080x1920:d=3 -i input/voice.wav "
+                              "-c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output/final.mp4"})],
+        [("done", {"summary": "Made the background blue."})],
+    ])
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: edit)
+    assert worker.main() == 0
+    assert "print('shots')" in edit.seen[1][0]["content"]                         # parent's code is back in /work
+    assert "make it blue" in edit.system[0] and "It watched them" in edit.system[0]   # request + words at the playhead
+    assert "does not exist yet" in edit.seen[2][0]["content"]                       # done refused before final.mp4
+    with conn.cursor() as cur:
+        cur.execute("SELECT status, reply, video_path, edited_path, edit_segments FROM renders WHERE render_id = %s", (eid,))
+        st, reply, vpath, epath, segs = cur.fetchone()
+    assert (st, reply, segs) == ("done", "Made the background blue.", [[0, 1], [2, 3]])
+    assert vpath == f"remixes/uid1/animate/{eid}.mp4" and epath == f"remixes/uid1/animate/{eid}-edit.mp4"
+    d = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(root / epath)],
+                             capture_output=True, text=True).stdout)
+    assert 1.8 < d < 2.3
+    assert "r001.py" in zipfile.ZipFile(root / f"renders/{eid}/work.zip").namelist()
+
+    # ── a request it can't do: failed with the reason, nothing uploaded ──
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, parent_id, instruction)"
+                    " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', %s, 'change the second line to say hello') RETURNING render_id", (pid, eid))
+        nid = cur.fetchone()[0]
+    no = FakeClient([[("cannot", {"reason": "That needs a new voiceover."})]])
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: no)
+    assert worker.main() == 0
+    assert '"make it blue" -> Made the background blue.' in no.system[0]            # earlier change in the history
+    with conn.cursor() as cur:
+        cur.execute("SELECT status, error, video_path FROM renders WHERE render_id = %s", (nid,))
+        assert cur.fetchone() == ("failed", "That needs a new voiceover.", None)

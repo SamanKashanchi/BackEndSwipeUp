@@ -17,6 +17,11 @@ Steps:
 
 The agent's shell runs WITHOUT this job's env (no DATABASE_URL, no API key).
 
+Chat edits (migration 0043, api/studio.py): a render with parent_id is an edit.
+It restores the parent's work files, rebuilds the inputs, and Claude changes
+only the visuals / sound effects the user asked for, re-renders, and answers in
+one line (renders.reply). The parent's timeline cuts are applied on top.
+
 Env: DATABASE_URL, ANTHROPIC_API_KEY (required); ANIMATE_MODEL (default claude-opus-5-5),
 VOICE_BUCKET, ANIMATE_MAX_MINUTES (default 50), ANIMATE_MAX_TURNS (default 160),
 ANIMATE_PRICE_IN / ANIMATE_PRICE_OUT ($ per million tokens, for the cost estimate only).
@@ -47,6 +52,8 @@ BUCKET = os.getenv("VOICE_BUCKET", "reel-swipe-app.firebasestorage.app")
 MODEL = os.getenv("ANIMATE_MODEL", "claude-opus-5-5")
 MAX_MINUTES = float(os.getenv("ANIMATE_MAX_MINUTES", "50"))
 MAX_TURNS = int(os.getenv("ANIMATE_MAX_TURNS", "160"))
+EDIT_MAX_MINUTES = float(os.getenv("ANIMATE_EDIT_MAX_MINUTES", "20"))
+EDIT_MAX_TURNS = int(os.getenv("ANIMATE_EDIT_MAX_TURNS", "60"))
 PRICE_IN = float(os.getenv("ANIMATE_PRICE_IN", "5"))
 PRICE_OUT = float(os.getenv("ANIMATE_PRICE_OUT", "25"))
 WORK = Path(os.getenv("ANIMATE_WORK", "/work"))
@@ -74,7 +81,7 @@ def claim(conn):
             "UPDATE renders SET status = 'running', started_at = NOW(), step = 'Starting', model = %s"
             " WHERE render_id = (SELECT render_id FROM renders WHERE status = 'queued' ORDER BY created_at"
             "                    FOR UPDATE SKIP LOCKED LIMIT 1)"
-            " RETURNING render_id, project_id, account_id, user_id, style_path",
+            " RETURNING render_id, project_id, account_id, user_id, style_path, parent_id, instruction, at_sec",
             (MODEL,),
         )
         return cur.fetchone()
@@ -202,6 +209,18 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}},
 ]
 
+EDIT_TOOLS = TOOLS[:-1] + [
+    {"name": "done", "description": "Call once the new /work/output/final.mp4 exists and you checked the changed part. "
+     "`summary` is shown to the creator in the chat: one short sentence on what you changed, in plain words.",
+     "input_schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}},
+    {"name": "cannot", "description": "Call instead of changing anything when the request can't be done here: it needs new words or a new "
+     "voiceover, it is unclear, or it is not about this video. `reason` is shown to the creator: one short sentence.",
+     "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}},
+]
+
+NOTES_RULE = ("Before you call done, write /work/NOTES.md for whoever edits this video later: which files make the video, "
+              "the exact commands to render and to mix the sound, and one line per shot with its time range and what it shows.")
+
 
 def system_prompt(skill_dir: Path, info: dict) -> str:
     return f"""You are the animation renderer inside SwipeUp Animation. A creator uploaded their own animation skill; your job is to make ONE finished video with it, exactly the way they would on their own computer with Claude Code.
@@ -218,7 +237,28 @@ Voice length {info['duration']} s, {info['words']} words.
 
 Deliver /work/output/final.mp4 (the format the skill asks for; if it does not say: 1080x1920, H.264, AAC, voice on top). Work inside /work (scratch space is yours). Run the skill's setup once if it has one. Check stills before the full render, fix what looks wrong, then render once and check the result with ffprobe and a few frames. Use every CPU core for the render (several processes) when the skill shows how.
 
-You have about {int(MAX_MINUTES)} minutes in total, so do not loop on polish: one round of stills, fixes, then the full render. Call progress with a short note at each stage (the creator sees it). Call done when final.mp4 is ready. There is no human to ask: decide yourself."""
+You have about {int(MAX_MINUTES)} minutes in total, so do not loop on polish: one round of stills, fixes, then the full render. Call progress with a short note at each stage (the creator sees it). {NOTES_RULE} Call done when final.mp4 is ready. There is no human to ask: decide yourself."""
+
+
+def edit_prompt(skill_dir: Path, info: dict, instruction: str, at_sec, history: list, near: str) -> str:
+    where = f"The creator's playhead was at {at_sec:.1f} s of this video" + (f", where the voice says: \"{near}\"" if near else "") + \
+        ". They are probably talking about the shot on screen there." if at_sec is not None else "They did not point at a moment."
+    past = "".join(f"\n- \"{t}\" -> {r}" for t, r in history) or " none"
+    return f"""You are the animation editor inside SwipeUp Animation. A finished video was made from a creator's own animation skill; now the creator asks for ONE change in a chat. Make exactly that change and render the video again.
+
+/work holds everything that made the current video: the code, plans and sound cue files (start with /work/NOTES.md if it exists, else list /work and find the main files). The skill is in {skill_dir} (SKILL.md and its tools); read only the parts you need to re-render the way it says. /work/input has the voiceover (voice.wav), words.json / words_display.json (word timings) and script.txt, all the same as last time. Voice length {info['duration']} s.
+
+The creator asks: "{instruction}"
+{where}
+Earlier changes in this chat (already in the code):{past}
+
+Rules:
+- Change only visuals and sound effects. Never change the words, the voiceover, the timing of the voice or the video length. If the request needs that, or is unclear, call cannot with a short reason.
+- Change as little as possible: edit the shot(s) or sound cues the request is about and keep everything else exactly as it is, in the skill's style.
+- Check a still of the changed shot first, then render the whole video once to /work/output/final.mp4 the same way it was made (same format, every CPU core), and check it with ffprobe and a frame of the changed part.
+- Update /work/NOTES.md (add a line for this change; create it with the render commands if it is missing).
+- Call progress with a short note at each stage. Call done with one plain sentence for the creator on what you changed.
+You have about {int(EDIT_MAX_MINUTES)} minutes. There is no human to ask: decide yourself."""
 
 
 def _clip(s: str, n: int = 20000) -> str:
@@ -269,7 +309,11 @@ def run_tool(name: str, args: dict, ctx: dict):
     if name == "progress":
         set_step(ctx["conn"], ctx["rid"], args.get("note", "")); return "ok"
     if name == "done":
+        if ctx.get("edit") and not (WORK / "output" / "final.mp4").exists():
+            return "error: /work/output/final.mp4 does not exist yet. Render it first."
         ctx["done"] = args.get("summary", ""); return "ok"
+    if name == "cannot":
+        ctx["cannot"] = args.get("reason", "") or "That change can't be made here."; return "ok"
     return f"unknown tool {name}"
 
 
@@ -284,21 +328,26 @@ def _move_cache_mark(messages: list) -> None:
         last[-1]["cache_control"] = {"type": "ephemeral"}
 
 
-def run_agent(conn, rid, skill_dir: Path, info: dict) -> str:
+class CannotDo(Exception):
+    """The edit agent said the request can't be done (shown to the creator)."""
+
+
+def run_agent(conn, rid, system_text: str, first: str, tools=None, max_minutes: float = MAX_MINUTES, max_turns: int = MAX_TURNS) -> str:
     client = anthropic.Anthropic()
-    ctx = {"conn": conn, "rid": rid, "done": None}
-    messages = [{"role": "user", "content": [{"type": "text", "text": "Make the video now. Start by reading the SKILL.md."}]}]
+    ctx = {"conn": conn, "rid": rid, "done": None, "cannot": None, "edit": tools is not None and tools is not TOOLS}
+    messages = [{"role": "user", "content": [{"type": "text", "text": first}]}]
     usage = {"in": 0, "out": 0, "cost": 0.0}
     t0 = time.monotonic()
-    system = [{"type": "text", "text": system_prompt(skill_dir, info), "cache_control": {"type": "ephemeral"}}]
-    for turn in range(MAX_TURNS):
-        left = MAX_MINUTES - (time.monotonic() - t0) / 60
+    system = [{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}]
+    tools = tools or TOOLS
+    for turn in range(max_turns):
+        left = max_minutes - (time.monotonic() - t0) / 60
         if left <= 0:
             raise RuntimeError("ran out of time")
         if left < 8 and turn % 5 == 0:
             messages[-1]["content"].append({"type": "text", "text": f"[{left:.0f} minutes left: finish the render and call done now.]"})
         _move_cache_mark(messages)
-        with client.messages.stream(model=MODEL, max_tokens=32000, system=system, tools=TOOLS, messages=messages) as stream:
+        with client.messages.stream(model=MODEL, max_tokens=32000, system=system, tools=tools, messages=messages) as stream:
             msg = stream.get_final_message()
         u = msg.usage
         cin = (u.input_tokens or 0); cw = getattr(u, "cache_creation_input_tokens", 0) or 0; cr = getattr(u, "cache_read_input_tokens", 0) or 0
@@ -321,6 +370,8 @@ def run_agent(conn, rid, skill_dir: Path, info: dict) -> str:
                 out = f"error: {type(exc).__name__}: {exc}"
             results.append({"type": "tool_result", "tool_use_id": c.id, "content": out})
         messages.append({"role": "user", "content": results})
+        if ctx["cannot"] is not None:
+            raise CannotDo(ctx["cannot"])
         if ctx["done"] is not None:
             return ctx["done"]
     raise RuntimeError("too many steps")
@@ -345,11 +396,89 @@ def finish_upload(conn, rid, uid, project_id) -> str:
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in WORK.rglob("*"):
             rel = p.relative_to(WORK)
-            if p.is_file() and p.suffix in (".py", ".json", ".txt", ".md", ".sh", ".js", ".html") and rel.parts[0] not in ("home", "tmp") \
+            if p.is_file() and p.suffix in (".py", ".json", ".txt", ".md", ".sh", ".js", ".html") and rel.parts[0] not in ("home", "tmp", "skill", "output") \
                     and p.stat().st_size < 2_000_000:
                 zf.write(p, str(rel))
     b.blob(f"renders/{rid}/work.zip").upload_from_string(buf.getvalue(), content_type="application/zip")
     return path
+
+
+def restore_work(parent_id) -> None:
+    """Unpack the parent render's work files into /work (not its skill/input/output)."""
+    data = _bucket().blob(f"renders/{parent_id}/work.zip").download_as_bytes()
+    zf = zipfile.ZipFile(io.BytesIO(data))
+    for i in zf.infolist():
+        n = i.filename
+        parts = n.split("/")
+        if i.is_dir() or n.startswith("/") or ".." in parts or parts[0] in ("skill", "input", "output", "home", "tmp"):
+            continue
+        target = WORK / n
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(i) as src, open(target, "wb") as out:
+            shutil.copyfileobj(src, out)
+
+
+def edit_history(conn, parent_id) -> list:
+    """(instruction, reply) of the earlier chat edits this one builds on, oldest first."""
+    out, cur_id = [], parent_id
+    with conn.cursor() as cur:
+        for _ in range(50):
+            cur.execute("SELECT parent_id, instruction, reply FROM renders WHERE render_id = %s", (cur_id,))
+            row = cur.fetchone()
+            if row is None or row[0] is None:
+                break
+            out.append((row[1] or "", row[2] or "done"))
+            cur_id = row[0]
+    return out[::-1]
+
+
+def words_near(inp: Path, at_sec, span: float = 2.0) -> str:
+    if at_sec is None:
+        return ""
+    try:
+        words = json.loads((inp / "words_display.json").read_text())
+    except Exception:
+        return ""
+    return " ".join(w for s, e, w in words if e >= at_sec - span and s <= at_sec + span)
+
+
+def cut_video(src: Path, dst: Path, segments: list) -> None:
+    """Same cut as api/studio.py: keep `segments` of src in order."""
+    has_audio = bool(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0",
+                                     str(src)], capture_output=True, text=True).stdout.strip())
+    parts, joins = [], []
+    for i, (s, e) in enumerate(segments):
+        parts.append(f"[0:v]trim={s:.3f}:{e:.3f},setpts=PTS-STARTPTS[v{i}]")
+        if has_audio:
+            parts.append(f"[0:a]atrim={s:.3f}:{e:.3f},asetpts=PTS-STARTPTS[a{i}]")
+        joins.append(f"[v{i}][a{i}]" if has_audio else f"[v{i}]")
+    graph = ";".join(parts) + ";" + "".join(joins) + f"concat=n={len(segments)}:v=1:a={1 if has_audio else 0}[v]" + ("[a]" if has_audio else "")
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(src), "-filter_complex", graph, "-map", "[v]"]
+    if has_audio:
+        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(dst)]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+
+def carry_cuts(conn, rid, uid, parent_id, video_path: str) -> None:
+    """Put the parent's timeline cuts on top of the new video."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT edit_segments FROM renders WHERE render_id = %s", (parent_id,))
+        row = cur.fetchone()
+    segments = row[0] if row else None
+    if isinstance(segments, str):
+        segments = json.loads(segments)
+    if not segments:
+        return
+    src = WORK / "output" / "carry_src.mp4"
+    _bucket().blob(video_path).download_to_filename(str(src))
+    dst = WORK / "output" / "carry_cut.mp4"
+    cut_video(src, dst, segments)
+    path = f"remixes/{uid}/animate/{rid}-edit.mp4"
+    _bucket().blob(path).upload_from_filename(str(dst), content_type="video/mp4")
+    with conn.cursor() as cur:
+        cur.execute("UPDATE renders SET edit_segments = %s, edited_path = %s, edited_at = NOW() WHERE render_id = %s",
+                    (json.dumps(segments), path, rid))
 
 
 def main() -> int:
@@ -358,8 +487,8 @@ def main() -> int:
     if job is None:
         log.info("nothing queued")
         return 0
-    rid, project_id, account_id, uid, style_path = job
-    log.info("render %s project %s account %s", rid, project_id, account_id)
+    rid, project_id, account_id, uid, style_path, parent_id, instruction, at_sec = job
+    log.info("render %s project %s account %s%s", rid, project_id, account_id, f" (edit of {parent_id})" if parent_id else "")
     try:
         if WORK.exists():
             shutil.rmtree(WORK)
@@ -368,15 +497,31 @@ def main() -> int:
         skill_dir = safe_extract(_bucket().blob(style_path).download_as_bytes(), WORK / "skill")
         set_step(conn, rid, "Preparing the voiceover")
         info = build_inputs(conn, project_id, WORK / "input")
-        set_step(conn, rid, "Reading your skill")
-        summary = run_agent(conn, rid, skill_dir, info)
+        if parent_id:
+            set_step(conn, rid, "Opening your video's files")
+            restore_work(parent_id)
+            text = edit_prompt(skill_dir, info, instruction or "", at_sec, edit_history(conn, parent_id), words_near(WORK / "input", at_sec))
+            summary = run_agent(conn, rid, text, "Make the change now.", tools=EDIT_TOOLS,
+                                max_minutes=EDIT_MAX_MINUTES, max_turns=EDIT_MAX_TURNS)
+        else:
+            set_step(conn, rid, "Reading your skill")
+            summary = run_agent(conn, rid, system_prompt(skill_dir, info), "Make the video now. Start by reading the SKILL.md.")
         set_step(conn, rid, "Uploading the video")
         path = finish_upload(conn, rid, uid, project_id)
+        if parent_id:
+            set_step(conn, rid, "Putting your cuts back")
+            carry_cuts(conn, rid, uid, parent_id, path)
         with conn.cursor() as cur:
-            cur.execute("UPDATE renders SET status = 'done', step = 'Done', video_path = %s, finished_at = NOW() WHERE render_id = %s",
-                        (path, rid))
+            cur.execute("UPDATE renders SET status = 'done', step = 'Done', video_path = %s, reply = %s, finished_at = NOW() WHERE render_id = %s",
+                        (path, (summary or "")[:500] if parent_id else None, rid))
             cur.execute("UPDATE projects SET status = 'exported', updated_at = NOW() WHERE project_id = %s", (project_id,))
         log.info("render %s done: %s", rid, summary[:300])
+        return 0
+    except CannotDo as exc:
+        log.info("edit %s declined: %s", rid, exc)
+        with conn.cursor() as cur:
+            cur.execute("UPDATE renders SET status = 'failed', error = %s, finished_at = NOW() WHERE render_id = %s",
+                        (str(exc)[:500], rid))
         return 0
     except Exception as exc:
         log.error("render %s failed: %s\n%s", rid, exc, traceback.format_exc())
