@@ -50,7 +50,8 @@ SCRIPT = [
      ("bash", {"command": "env | grep -c DATABASE_URL; ffmpeg -v error -y -f lavfi -i color=c=orange:s=1080x1920:d=2 -i input/voice.wav "
                           "-c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output/final.mp4 && ffmpeg -v error -y -ss 0.5 -i output/final.mp4 -frames:v 1 output/still.jpg; "
                           "python3 -c \"import json;print(len(json.load(open('input/words.json'))))\""})],
-    [("view_image", {"path": "output/still.jpg"}), ("write_file", {"path": "r001.py", "content": "print('shots')"})],
+    [("view_image", {"path": "output/still.jpg"}), ("write_file", {"path": "r001.py", "content": "print('shots')"}),
+     ("write_file", {"path": "skill/mystyle/r002.py", "content": "print('in skill')"})],
     [("done", {"summary": "made it"})],
 ]
 
@@ -85,6 +86,7 @@ def test_render_end_to_end(tmp_path, monkeypatch):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("mystyle/SKILL.md", "---\nname: test\n---\nMake a video.")
+        zf.writestr("mystyle/setup.sh", "echo setup-ran > $HOME/setup.txt")
     (root / "styles/acc1").mkdir(parents=True); (root / "styles/acc1/s.zip").write_bytes(buf.getvalue())
     texts = ["In 1916, a tree.", "It watched them."]
     (root / "voice").mkdir()
@@ -132,7 +134,8 @@ def test_render_end_to_end(tmp_path, monkeypatch):
                     " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', %s, 'make it blue', 1.6) RETURNING render_id", (pid, rid))
         eid = cur.fetchone()[0]
     edit = FakeClient([
-        [("read_file", {"path": "r001.py"})],
+        [("read_file", {"path": "r001.py"}), ("read_file", {"path": "skill/mystyle/r002.py"}),
+         ("bash", {"command": "cat home/setup.txt; ffprobe -v error -show_entries format=duration -of csv=p=0 prev/final.mp4"})],
         [("done", {"summary": "too early"})],
         [("bash", {"command": "ffmpeg -v error -y -f lavfi -i color=c=blue:s=1080x1920:d=3 -i input/voice.wav "
                               "-c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output/final.mp4"})],
@@ -141,6 +144,8 @@ def test_render_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: edit)
     assert worker.main() == 0
     assert "print('shots')" in edit.seen[1][0]["content"]                         # parent's code is back in /work
+    assert "in skill" in edit.seen[1][1]["content"]                               # ... also what it wrote inside the skill folder
+    assert "setup-ran" in edit.seen[1][2]["content"] and "[exit 0]" in edit.seen[1][2]["content"]   # setup ran, previous video there
     assert "make it blue" in edit.system[0] and "It watched them" in edit.system[0]   # request + words at the playhead
     assert "does not exist yet" in edit.seen[2][0]["content"]                       # done refused before final.mp4
     with conn.cursor() as cur:

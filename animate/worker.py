@@ -255,10 +255,15 @@ Earlier changes in this chat (already in the code):{past}
 Rules:
 - Change only visuals and sound effects. Never change the words, the voiceover, the timing of the voice or the video length. If the request needs that, or is unclear, call cannot with a short reason.
 - Change as little as possible: edit the shot(s) or sound cues the request is about and keep everything else exactly as it is, in the skill's style.
-- Check a still of the changed shot first, then render the whole video once to /work/output/final.mp4 the same way it was made (same format, every CPU core), and check it with ffprobe and a frame of the changed part.
+- BE FAST: the creator is waiting. Aim for under 10 tool calls. Don't read files you don't need, the skill's setup already ran (fonts and packages are in place), don't re-check things that worked before.
+- The current video is /work/prev/final.mp4. Re-render ONLY what changed and splice it in:
+  * visual change: render just the frames of the changed shot(s) (most skills can render a frame range), encode that piece with the same settings (fps, size, codec), and replace that time range of /work/prev/final.mp4's video with ffmpeg, keeping the audio as is.
+  * sound-effect change: re-mix the audio the way the skill does and put it on /work/prev/final.mp4's video with -c:v copy.
+  Only render the whole video if splicing is impossible. Write the result to /work/output/final.mp4.
+- Check ONE still of the changed shot (from the final file) and the duration with ffprobe. Same length as before, or fix it.
 - Update /work/NOTES.md (add a line for this change; create it with the render commands if it is missing).
 - Call progress with a short note at each stage. Call done with one plain sentence for the creator on what you changed.
-You have about {int(EDIT_MAX_MINUTES)} minutes. There is no human to ask: decide yourself."""
+You have at most {int(EDIT_MAX_MINUTES)} minutes, but a small change should take 1 to 2. There is no human to ask: decide yourself."""
 
 
 def _clip(s: str, n: int = 20000) -> str:
@@ -396,7 +401,7 @@ def finish_upload(conn, rid, uid, project_id) -> str:
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in WORK.rglob("*"):
             rel = p.relative_to(WORK)
-            if p.is_file() and p.suffix in (".py", ".json", ".txt", ".md", ".sh", ".js", ".html") and rel.parts[0] not in ("home", "tmp", "skill", "output") \
+            if p.is_file() and p.suffix in (".py", ".json", ".txt", ".md", ".sh", ".js", ".html") and rel.parts[0] not in ("home", "tmp", "output") \
                     and p.stat().st_size < 2_000_000:
                 zf.write(p, str(rel))
     b.blob(f"renders/{rid}/work.zip").upload_from_string(buf.getvalue(), content_type="application/zip")
@@ -404,18 +409,41 @@ def finish_upload(conn, rid, uid, project_id) -> str:
 
 
 def restore_work(parent_id) -> None:
-    """Unpack the parent render's work files into /work (not its skill/input/output)."""
+    """Unpack the parent render's work files into /work, over the fresh skill
+    (skills like Anmol's keep the per-video code, rNNN.py, inside the skill
+    folder). Input/output are rebuilt, not restored."""
     data = _bucket().blob(f"renders/{parent_id}/work.zip").download_as_bytes()
     zf = zipfile.ZipFile(io.BytesIO(data))
     for i in zf.infolist():
         n = i.filename
         parts = n.split("/")
-        if i.is_dir() or n.startswith("/") or ".." in parts or parts[0] in ("skill", "input", "output", "home", "tmp"):
+        if i.is_dir() or n.startswith("/") or ".." in parts or parts[0] in ("input", "output", "home", "tmp"):
             continue
         target = WORK / n
         target.parent.mkdir(parents=True, exist_ok=True)
         with zf.open(i) as src, open(target, "wb") as out:
             shutil.copyfileobj(src, out)
+
+
+def fetch_previous(conn, parent_id) -> Path:
+    """The parent's uncut video, so an edit can re-render one shot and splice it in."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT video_path FROM renders WHERE render_id = %s", (parent_id,))
+        path = cur.fetchone()[0]
+    dest = WORK / "prev" / "final.mp4"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _bucket().blob(path).download_to_filename(str(dest))
+    return dest
+
+
+def run_setup(skill_dir: Path) -> None:
+    """Run the skill's setup.sh (fonts into $HOME, packages) so the edit agent doesn't spend a turn on it."""
+    setup = skill_dir / "setup.sh"
+    if not setup.exists():
+        return
+    (WORK / "tmp").mkdir(exist_ok=True)
+    r = subprocess.run(["sh", str(setup)], cwd=skill_dir, env=_clean_env(), capture_output=True, text=True, timeout=600)
+    log.info("setup.sh exit %s: %s", r.returncode, (r.stdout + r.stderr)[-500:])
 
 
 def edit_history(conn, parent_id) -> list:
@@ -500,6 +528,8 @@ def main() -> int:
         if parent_id:
             set_step(conn, rid, "Opening your video's files")
             restore_work(parent_id)
+            fetch_previous(conn, parent_id)
+            run_setup(skill_dir)
             text = edit_prompt(skill_dir, info, instruction or "", at_sec, edit_history(conn, parent_id), words_near(WORK / "input", at_sec))
             summary = run_agent(conn, rid, text, "Make the change now.", tools=EDIT_TOOLS,
                                 max_minutes=EDIT_MAX_MINUTES, max_turns=EDIT_MAX_TURNS)
