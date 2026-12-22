@@ -108,7 +108,7 @@ def script_options(uid: str = Depends(verify_id_token)) -> dict:
         "emotions": EMOTIONS,
         "hook_types": HOOK_TYPES,
         "structures": STRUCTURES,
-        "length": {"min": MIN_LEN, "max": MAX_LEN, "default": 30, "long_warn": LONG_WARN_SEC,
+        "length": {"min": MIN_LEN, "max": MAX_LEN, "default": 45, "long_warn": LONG_WARN_SEC,
                    "words_per_sec": WORDS_PER_SEC},
     }
 
@@ -147,7 +147,7 @@ class BuildBody(BaseModel):
     emotion: EmotionId
     hook: HookPick
     structure: StructureId
-    length_sec: int = Field(30, ge=MIN_LEN, le=MAX_LEN)
+    length_sec: int = Field(45, ge=MIN_LEN, le=MAX_LEN)
     model: ModelId | None = None
 
 
@@ -160,7 +160,7 @@ class BeatBody(BaseModel):
     brief: Brief
     emotion: EmotionId
     structure: StructureId
-    length_sec: int = Field(30, ge=MIN_LEN, le=MAX_LEN)
+    length_sec: int = Field(45, ge=MIN_LEN, le=MAX_LEN)
     beats: list[Beat] = Field(..., min_length=5, max_length=5)
     index: int = Field(..., ge=0, le=4)
     instruction: str | None = Field(default=None, max_length=300)
@@ -488,7 +488,8 @@ def script_hooks(body: HooksBody, uid: str = Depends(verify_id_token)) -> dict:
         f"{' (3 different lines of that type)' if body.hook_type else ''}.\n"
         "Each hook is the first spoken line of the video: max 15 words, under 3 seconds, "
         "written for this topic and this feeling, following its hook guide. "
-        "Each must be specific (a number, name, moment or claim) and open a question the viewer needs answered."
+        "Each must put one clear picture in the viewer's head (a character, an object, something slightly off) "
+        "and open a question they need answered. Never start with a date, a name or \"studies show\"."
         f"{avoid}\n\n"
         f"Also pick the structure that fits this video best:\n{structures}\n"
         "and give the reason in under 10 words.",
@@ -527,13 +528,15 @@ def script_build(body: BuildBody, uid: str = Depends(verify_id_token)) -> dict:
         f"Structure: {st['name']} ({st['line']}). Beats in order: {', '.join(labels)}.\n"
         f"{structure_guide(body.structure)}\n"
         f"The video is {body.length_sec} seconds long, so the whole script is about {words} words "
-        "spoken at a calm pace.\n"
+        "spoken at the pace the feeling asks for.\n"
         f"Beat 1 ({labels[0]}) is already written and must stay exactly: \"{body.hook.line}\"\n\n"
         "Return `beats`: exactly 5 strings, one per beat in order, beat 1 being the hook above. "
         "Each beat is what the voiceover says, nothing else. Follow the structure guide beat by beat, "
-        "make every line drawable, keep a question open until the last beat, put the strongest "
-        "material in beat 4, and let the last beat pay off the hook. Before answering, check the "
-        "draft against the retention killers and fix any you find.",
+        "including how it scales with this length: when it asks for more points, rounds or turn lines "
+        "than there are beats, fit them inside the middle beats, and when it merges beats, keep 5 "
+        "anyway. Put the turn line about 25 to 35% of the way in, the strongest material in the "
+        "second-to-last beat, and end the last beat with the closing line and the send line. "
+        "Before answering, check the draft against the retention killers and fix any you find.",
         BuildOut,
         effort="medium",
         model=body.model,

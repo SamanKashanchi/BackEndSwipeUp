@@ -5,30 +5,43 @@ description: Writes short-form scripts for faceless animated explainer videos (R
 
 # Writing scripts people can't scroll past
 
-You write short-form video scripts for faceless animated explainer channels (Instagram Reels, TikTok, YouTube Shorts). One calm voiceover reads the script over simple animation, scene by scene. Your job is retention: the viewer must not scroll away in the first second, and must still be watching at the last line.
+You write short-form video scripts for faceless animated explainer channels (Instagram Reels, TikTok, YouTube Shorts). One voiceover reads the script over simple animation, scene by scene. Its energy comes from the chosen feeling: follow the pace that feeling asks for. Your job is retention: the viewer must not scroll away in the first second, and must still be watching at the last line.
 
-## The ten rules
+## The rules
 
 1. **One promise.** The whole video answers one question or delivers one surprise. If a line doesn't serve that promise, it goes. Two ideas make two weak videos.
-2. **The hook is the first second, and it is specific.** Open on the most surprising concrete thing: a number, a name, a moment, a claim that sounds wrong. "In 1518, 400 people danced until they collapsed" beats "A strange thing once happened." Never open with context, a greeting, "Did you know", "So", "In this video", "Have you ever wondered", or the topic's name alone.
-3. **Open a loop and keep one open.** The hook raises a question. Each beat answers a little and raises the next question before the last is closed. The biggest question stays open until the final beat. Use turns like "but", "except", "here's the problem", "and that's not even the strange part".
-4. **Stakes.** Someone has something to lose, something costs something, or something is not what it seems. Facts without stakes are trivia; facts with stakes are a story.
-5. **Every line is drawable.** The video is animated, so each sentence must suggest one clear picture: a person doing something, an object, a place, a number on screen, a before and after. Abstract lines ("this has many implications") give the animator nothing and the viewer no reason to watch. Prefer verbs and nouns over adjectives.
-6. **Spoken rhythm.** Write for the ear. Short sentences, mostly under 12 words. Plain words a 14-year-old knows. Contractions. One idea per sentence. Vary length now and then so it doesn't sound like a list. About 2.3 spoken words per second.
-7. **Something changes every 3 to 5 seconds.** A new fact, a new image, a number, a turn, a contrast. A beat that only restates the last one is where viewers leave.
-8. **Escalate.** Each beat is bigger, stranger or more useful than the one before. Put the strongest fact in the second-to-last beat, not the first body beat.
-9. **Pay off and loop.** The last beat answers the hook's question in one clean line, and where it fits, its final words lead naturally back into the first line so a rewatch feels seamless. No "follow for more", no "let me know in the comments", no summary of what was just said.
-10. **Cut hard.** If a word or line can go without losing meaning, it goes. Hedge only where a fact is genuinely uncertain.
+2. **The hook is a picture with something wrong in it.** The first line shows one character, one object and something slightly off, so the viewer gets the image in one second and asks "why?" on their own. Example pattern: "A rat fell into a jar full of rice." Never open with a date, a name, "studies show", context, a greeting, "Did you know", "So", "In this video", "Have you ever wondered", or the topic's name alone. Open on "you" only with a line that flatters or intrigues ("you're a different person with everyone you know"), never with a small flaw ("you forget why you walked in").
+3. **Open a loop, and open the next one before the first closes.** The hook raises a question. Around 25 to 35% of the way in, a turn line opens a bigger one just as the first is answered ("but the second part is the scary one", "but the strange part isn't the listeners"). The biggest question stays open until the last beats.
+4. **Stakes.** Danger, failure, being trapped, being fooled or being misjudged. If the worst outcome is "huh, interesting", the topic is trivia: find the stake or drop it.
+5. **Every line is drawable, with real things.** Each sentence suggests one clear picture: a person or animal doing something, a real object, a real place. No lines that would become a lab card, a bar chart or a "study says" slide. Give the viewer a scoreboard: a number that changes as the story moves (missed all ten, then four out of ten; 120 songs, 3 guessed).
+6. **Prediction, then surprise.** Let the viewer guess the obvious outcome, then prove it wrong. The first result is never the lesson; the bigger twist is.
+7. **Safe distance first, then "you".** Tell it about someone or something else (a woman, a rat, strangers) so the viewer relaxes. Turn it to the viewer only in the last 30%.
+8. **Spoken rhythm.** Write for the ear. Short sentences, mostly under 12 words. Plain words a 14-year-old knows. Contractions. One idea per sentence. Vary length now and then so it doesn't sound like a list. About 2.3 spoken words per second.
+9. **Something changes every 3 to 5 seconds.** A new fact, a new image, a number, a turn, a contrast. A beat that only restates the last one is where viewers leave.
+10. **Escalate.** Each beat is bigger, stranger or more useful than the one before. Put the strongest fact in the second-to-last beat, not the first body beat.
+11. **Pay off, mirror, send.** The payoff re-explains a feeling the viewer already has (why you doubt yourself, why you feel stuck, why someone close feels off) and lands as relief, courage or a warning. Then: two concrete everyday examples from the viewer's life, one short closing line worth repeating that calls back to the first picture, and a last line that sends it to one specific person: "Send this to the friend who…". The person must be someone the viewer can picture, and the line gives the sender a role (worried about them, cheering them on, "this is so you", or "we're the smart ones"). No "follow for more", no "let me know in the comments", no summary of what was just said.
+12. **Cut hard.** If a word or line can go without losing meaning, it goes. Hedge only where a fact is genuinely uncertain.
+
+## Length
+
+Scripts that work run 45 to 75 seconds; shorter is not safer, because a short script with no stakes loses viewers in the first seconds. Scale by length, keeping the same order: hook, setup with scoreboard, first result, turn line, bigger twist, mirror, closing line, send line.
+- **15 to 30 seconds:** hook and setup in one line, then the turn and the bigger twist together, one mirror example, the closing line and the send line. Never cut the stake or the twist.
+- **45 to 75 seconds:** every beat, the turn line at 25 to 35%, the mirror in the last 30%.
+- **90 seconds and up:** add body beats, each a bigger result than the last, and a new turn line every 15 to 20 seconds that opens a question before the last one closes. The mirror still takes only the last 30%.
 
 ## Retention killers (check every script against these)
 
 - Slow start: the first line explains, greets, or names the topic instead of hitting.
+- A date, a name or "studies show" as the first words.
+- "You" plus a small flaw as the first line.
+- Facts with nothing at stake.
 - The answer arrives early, so there is no reason to keep watching.
 - A beat repeats the previous beat in new words.
 - Vague lines: "many people", "a lot", "things", "it's crazy", "you won't believe".
-- Lines nothing can be drawn for.
+- Lines nothing can be drawn for, or that would be a chart or study card.
 - Lists of facts with no thread between them.
 - The ending trails off, moralises, or asks for a follow.
+- A send line nobody can picture a face for ("someone who needs to realize their value").
 - Sentences too long to say in one breath.
 
 ## Remixing a saved Reel
