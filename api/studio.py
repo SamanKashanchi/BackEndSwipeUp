@@ -278,7 +278,7 @@ def chat_edit(account_id: str, project_id: str, body: ChatBody, uid: str = Depen
 # ── script & voice ───────────────────────────────────────────────────────────
 
 def _script(cur, project_id: str) -> dict | None:
-    cur.execute("SELECT s.beats, s.emotion, s.structure, s.hook_type, p.video_id FROM scripts s JOIN projects p"
+    cur.execute("SELECT s.beats, s.emotion, s.structure, s.hook_type, p.video_id, s.length_sec FROM scripts s JOIN projects p"
                 " ON p.project_id = s.project_id WHERE s.project_id = %s", (project_id,))
     r = cur.fetchone()
     if r is None:
@@ -286,7 +286,7 @@ def _script(cur, project_id: str) -> dict | None:
     cur.execute("SELECT voice_id, speed FROM voiceover_lines WHERE project_id = %s ORDER BY beat_index LIMIT 1", (project_id,))
     v = cur.fetchone()
     return {"beats": [{"label": b.get("label", ""), "text": b.get("text", "")} for b in (r[0] or [])],
-            "emotion": r[1], "structure": r[2], "hook_type": r[3], "video_id": r[4],
+            "emotion": r[1], "structure": r[2], "hook_type": r[3], "video_id": r[4], "length_sec": r[5] or 45,
             "voice_id": v[0] if v else None, "speed": float(v[1]) if v else 1.0}
 
 
