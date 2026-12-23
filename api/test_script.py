@@ -70,7 +70,7 @@ BRIEF = {"account_id": "acc1", "video_id": "v1"}
 
 def test_brief_text_has_reel_and_no_niche():
     text = script._brief_text(FAKE_CTX)
-    assert "@recode_mind_" in text and "remakes this Reel" in text
+    assert "@recode_mind_" in text and "best viral script" in text
     assert "Niche" not in text and "examples" not in text
 
 
@@ -207,3 +207,9 @@ def test_beat_options(client):
     assert r.json()["options"] == ["one", "two", "three"] and "hooks" in client.calls[-1][0]
     r = client.post("/script/beat-options", json={**body, "index": 3, "style": "shorter", "exclude": ["old one"]})
     assert r.status_code == 200 and "shorter" in client.calls[-1][0] and "old one" in client.calls[-1][0]
+
+
+def test_remix_goal_replaces_hard_rule():
+    assert "never its words" not in script.SYSTEM
+    assert "best viral script" in script.SYSTEM
+    assert "## Truth" in script.SYSTEM and "Retention killers" in script.SYSTEM

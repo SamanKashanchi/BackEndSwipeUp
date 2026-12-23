@@ -233,7 +233,23 @@ def _sections(text: str) -> dict[str, str]:
     return out
 
 
-SYSTEM = _strip_frontmatter((SKILL_DIR / "SKILL.md").read_text(encoding="utf-8"))
+# saman 12-22: no hard "never use its words" rule for saved Reels. The goal is
+# the best viral script; whatever works in the Reel may stay. Anmol's SKILL.md
+# is left as he wrote it; only its remix section is swapped here.
+REMIX_GOAL = (
+    "## Remixing a saved Reel\n\n"
+    "Your job is the best viral script on this Reel's idea: it grabs attention in the first second and "
+    "viewers instantly see themselves in it. Keep whatever makes the Reel work (its idea, the name it gives "
+    "the thing, its most relatable moments, its payoff) when it is the strongest option, and make everything "
+    "else better. The viewer should leave with something they can use or repeat.\n"
+)
+
+
+def _swap_remix(text: str) -> str:
+    return re.sub(r"## Remixing a saved Reel\n.*?(?=\n## )", REMIX_GOAL, text, count=1, flags=re.S)
+
+
+SYSTEM = _swap_remix(_strip_frontmatter((SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")))
 FEELING_GUIDE = _sections((SKILL_DIR / "feelings.md").read_text(encoding="utf-8"))
 HOOK_GUIDE = _sections((SKILL_DIR / "hooks.md").read_text(encoding="utf-8"))
 STRUCTURE_GUIDE = _sections((SKILL_DIR / "structures.md").read_text(encoding="utf-8"))
@@ -400,7 +416,7 @@ def _brief_text(ctx: dict) -> str:
         f"Caption: {_clean(v['caption'])}\n"
         f"Hashtags: {' '.join('#' + h for h in v['hashtags'][:15])}{said}\n"
         "</reel>\n"
-        "The new video remakes this Reel's idea and feel with all-new words."
+        "Make the best viral script on this Reel's idea."
     )
 
 
