@@ -70,7 +70,7 @@ BRIEF = {"account_id": "acc1", "video_id": "v1"}
 
 def test_brief_text_has_reel_and_no_niche():
     text = script._brief_text(FAKE_CTX)
-    assert "@recode_mind_" in text and "remakes this Reel" in text
+    assert "@recode_mind_" in text and "best viral script" in text
     assert "Niche" not in text and "examples" not in text
 
 
