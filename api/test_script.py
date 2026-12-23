@@ -207,3 +207,9 @@ def test_beat_options(client):
     assert r.json()["options"] == ["one", "two", "three"] and "hooks" in client.calls[-1][0]
     r = client.post("/script/beat-options", json={**body, "index": 3, "style": "shorter", "exclude": ["old one"]})
     assert r.status_code == 200 and "shorter" in client.calls[-1][0] and "old one" in client.calls[-1][0]
+
+
+def test_remix_goal_replaces_hard_rule():
+    assert "never its words" not in script.SYSTEM
+    assert "best viral script" in script.SYSTEM
+    assert "## Truth" in script.SYSTEM and "Retention killers" in script.SYSTEM
