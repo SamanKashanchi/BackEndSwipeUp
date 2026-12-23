@@ -24,6 +24,7 @@ VOICE_BUCKET (shared with voice.py).
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import re
@@ -254,7 +255,23 @@ def get_animate(account_id: str, project_id: str, uid: str = Depends(verify_id_t
         _check_project(cur, account_id, project_id)
         cur.execute("SELECT name FROM animation_styles WHERE account_id = %s", (account_id,))
         st = cur.fetchone()
-        return {"style": st[0] if st else None, "render": _render_out(_latest(cur, project_id))}
+        r = _latest(cur, project_id)
+        out = _render_out(r)
+        if out and r[1] == "running":
+            out["live"] = _live(cur, r[0])
+        return {"style": st[0] if st else None, "render": out}
+
+
+def _live(cur, render_id) -> dict | None:
+    """The worker's storyboard progress (shots, stills, phase), or None before it starts."""
+    cur.execute("SELECT user_id FROM renders WHERE render_id = %s", (render_id,))
+    row = cur.fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(GET(f"remixes/{row[0]}/animate/live/{render_id}/progress.json"))
+    except Exception:
+        return None
 
 
 @router.post("/account/{account_id}/projects/{project_id}/animate")

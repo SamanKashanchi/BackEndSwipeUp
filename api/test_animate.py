@@ -137,3 +137,15 @@ def test_animate_queues_once_and_reports(env):
     assert out["style"] == "unstuckstick-animation" and out["render"]["status"] == "done"
     assert out["render"]["video_url"].endswith("/o/remixes%2Fuid1%2Fanimate%2Fx.mp4?alt=media")
     assert c.get("/account/acc1/projects/00000000-0000-0000-0000-000000000000/animate").status_code == 404
+
+
+def test_animate_returns_live_progress(env, monkeypatch):
+    c, pid, pool = env[0], env[1], env[4]
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, status, step)"
+                     " VALUES (%s, 'acc1', 'uid1', 'styles/a.zip', 'running', 'x')", (pid,))
+        conn.commit()
+    seen = []
+    monkeypatch.setattr(animate, "GET", lambda p: (seen.append(p), b'{"phase": "drawing", "shots": []}')[1])
+    r = c.get(f"/account/acc1/projects/{pid}/animate").json()["render"]
+    assert r["live"]["phase"] == "drawing" and seen[0].startswith("remixes/uid1/animate/live/")

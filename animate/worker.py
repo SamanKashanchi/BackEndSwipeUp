@@ -37,6 +37,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import zipfile
@@ -547,6 +548,161 @@ echo "wrote /work/output/final.mp4 ($(ffprobe -v error -show_entries format=dura
 """
 
 
+# ── live progress (the Animate screen's storyboard) ──────────────────────────
+# A light thread watches /work while the agent works: once the video's code has
+# its shot list it publishes the shots (time, words said, script line); as the
+# frames render it uploads each shot's first frame as a small still. Written to
+# remixes/{uid}/animate/live/{rid}/ (public read, like the video). Best effort:
+# it never touches the render and errors are only logged.
+
+FRAME_RE = re.compile(r"^(\d{4,6})\.(jpg|png)$")
+
+
+class Progress:
+    def __init__(self, rid, uid, info: dict, every: float = 4.0, fps: float = 60.0, upload=None):
+        self.rid, self.base = str(rid), f"remixes/{uid}/animate/live/{rid}"
+        self.duration, self.every, self.fps = float(info.get("duration") or 0), every, fps
+        self.t0 = time.time()
+        self.phase = "setup"
+        self.shots: list[dict] = []
+        self.sent: set = set()
+        self.last = ""
+        self.stop_ev = threading.Event()
+        self.upload = upload or self._upload
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        try:
+            self.words = json.loads((WORK / "input" / "words_display.json").read_text())
+            beats = json.loads((WORK / "input" / "beats.json").read_text())
+        except Exception:
+            self.words, beats = [], []
+        self.lines = [b.get("text", "") for b in beats if isinstance(b, dict)]
+
+    @staticmethod
+    def _upload(path: str, data: bytes, ctype: str) -> None:
+        blob = _bucket().blob(path)
+        blob.cache_control = "no-store"
+        blob.upload_from_string(data, content_type=ctype)
+
+    def url(self, name: str) -> str:
+        from urllib.parse import quote
+        return f"https://firebasestorage.googleapis.com/v0/b/{BUCKET}/o/{quote(self.base + '/' + name, safe='')}?alt=media"
+
+    def start(self, phase: str = "planning"):
+        self.phase = phase
+        self.thread.start()
+        return self
+
+    def set(self, phase: str) -> None:
+        self.phase = phase
+        self.tick()
+
+    def stop(self, phase: str | None = None) -> None:
+        if phase:
+            self.phase = phase
+        self.stop_ev.set()
+        self.tick()
+
+    def _loop(self) -> None:
+        while not self.stop_ev.wait(self.every):
+            self.tick()
+
+    # which script line (0..n) is being said at time t
+    def _line_at(self, t: float) -> int | None:
+        if not self.words or not self.lines:
+            return None
+        counts = [len(re.findall(r"[\w']+", l)) for l in self.lines]
+        i = next((k for k, w in enumerate(self.words) if w[0] >= t - 0.05), len(self.words) - 1)
+        n = 0
+        for li, c in enumerate(counts):
+            n += c
+            if i < n:
+                return li
+        return len(counts) - 1
+
+    def _said(self, a: float, b: float) -> str:
+        return " ".join(w[2] for w in self.words if a - 0.05 <= w[0] < b)[:120]
+
+    def _find_shots(self) -> None:
+        for p in sorted(WORK.rglob("r*.py"), key=lambda q: q.stat().st_mtime, reverse=True):
+            try:
+                if p.stat().st_mtime < self.t0:
+                    continue
+                m = SHOTS_RE.search(p.read_text(errors="ignore"))
+            except Exception:
+                continue
+            if not m:
+                continue
+            found = [(float(a), fn) for a, fn in SHOT_RE.findall(m.group(1))]
+            if len(found) < 2:
+                continue
+            found.sort()
+            out = []
+            for k, (a, fn) in enumerate(found):
+                b = found[k + 1][0] if k + 1 < len(found) else max(self.duration, a + 1)
+                name = re.sub(r"^s_?", "", fn).replace("_", " ").strip() or fn
+                out.append({"i": k, "start": round(a, 2), "end": round(b, 2), "name": name,
+                            "said": self._said(a, b), "line": self._line_at(a), "still": None})
+            # keep stills already sent when the plan changes a little
+            old = {(x["start"], x["name"]): x["still"] for x in self.shots}
+            for x in out:
+                x["still"] = old.get((x["start"], x["name"]))
+            self.shots = out
+            if self.phase in ("setup", "planning"):
+                self.phase = "drawing"
+            return
+
+    def _frames(self) -> dict:
+        best: dict = {}
+        for d in [WORK] + [p for p in WORK.rglob("*") if p.is_dir() and p.name not in ("input", "output", "__pycache__")]:
+            try:
+                if d.stat().st_mtime < self.t0:
+                    continue
+                got = {}
+                for f in os.scandir(d):
+                    m = FRAME_RE.match(f.name)
+                    if m:
+                        got[int(m.group(1))] = f.path
+            except Exception:
+                continue
+            if len(got) > len(best):
+                best = got
+        return best
+
+    def tick(self) -> None:
+        try:
+            self._find_shots()
+            frames = self._frames() if self.shots else {}
+            total = int(self.duration * self.fps) or 1
+            for x in self.shots:
+                if x["still"]:
+                    continue
+                f = frames.get(int(round((x["start"] + min(0.4, (x["end"] - x["start"]) / 2)) * self.fps)))
+                if not f:
+                    continue
+                try:
+                    small = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", f, "-vf", "scale=270:-2", "-q:v", "6",
+                                            "-f", "image2", "-vcodec", "mjpeg", "pipe:1"], capture_output=True, timeout=20).stdout
+                    if small:
+                        name = f"{x['i']:03d}.jpg"
+                        self.upload(f"{self.base}/{name}", small, "image/jpeg")
+                        x["still"] = self.url(name)
+                except Exception as exc:
+                    log.warning("still upload failed: %s", exc)
+            done = len(frames)
+            if self.phase == "drawing" and self.shots and done >= total * 0.97:
+                self.phase = "sound"
+            if (WORK / "output" / "final.mp4").exists() and self.phase in ("drawing", "sound"):
+                self.phase = "finishing"
+            state = {"phase": self.phase, "elapsed": round(time.time() - self.t0), "duration": self.duration,
+                     "frames": {"done": min(done, total), "total": total}, "shots": self.shots, "lines": self.lines}
+            body = json.dumps(state)
+            if body != self.last:
+                self.upload(f"{self.base}/progress.json", body.encode(), "application/json")
+                self.last = body
+        except Exception as exc:
+            log.warning("progress tick failed: %s", exc)
+
+
 def restore_inputs(conn, project_id, parent_id) -> None:
     """A script/voice change failed: the shown video is still the parent, so put its script + voiceover back."""
     try:
@@ -752,7 +908,11 @@ def process(conn, job) -> int:
                                 max_minutes=EDIT_MAX_MINUTES, max_turns=EDIT_MAX_TURNS, model=EDIT_MODEL)
         else:
             set_step(conn, rid, "Reading your skill")
-            summary = run_agent(conn, rid, system_prompt(skill_dir, info), "Make the video now. Start by reading the SKILL.md.")
+            live = Progress(rid, uid, info).start("planning")
+            try:
+                summary = run_agent(conn, rid, system_prompt(skill_dir, info), "Make the video now. Start by reading the SKILL.md.")
+            finally:
+                live.stop("finishing")
         set_step(conn, rid, "Uploading the video")
         path = finish_upload(conn, rid, uid, project_id)
         if parent_id and kind != "redo":     # a redo changes the timing, so old cuts don't fit

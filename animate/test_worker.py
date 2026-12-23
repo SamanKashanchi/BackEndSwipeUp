@@ -264,3 +264,36 @@ def test_find_shot_and_splice(tmp_path, monkeypatch):
         r, g, b = Image.open(tmp_path / "s.png").convert("RGB").getpixel((50, 90))
         assert (b > r) == blue, (t, r, g, b)
     assert worker.video_fps(work / "prev/final.mp4") == 30
+
+
+def test_progress_storyboard(tmp_path, monkeypatch):
+    """Shots appear once the code has a shot list; each shot gets a still when its frames exist."""
+    import time as _t
+    monkeypatch.setattr(worker, "WORK", tmp_path)
+    (tmp_path / "input").mkdir()
+    (tmp_path / "input" / "words_display.json").write_text(json.dumps(
+        [[0.0, 0.4, "You're"], [0.4, 0.8, "the"], [0.8, 1.2, "friend."], [1.3, 1.7, "Four"], [1.7, 2.2, "chats."]]))
+    (tmp_path / "input" / "beats.json").write_text(json.dumps([{"label": "Hook", "text": "You're the friend."},
+                                                                {"label": "Setup", "text": "Four chats."}]))
+    sent = {}
+    p = worker.Progress("rid1", "uid1", {"duration": 2.5}, every=999, fps=10, upload=lambda path, data, ct: sent.__setitem__(path, data))
+    p.t0 = _t.time() - 1
+    p.tick()
+    assert json.loads(sent["remixes/uid1/animate/live/rid1/progress.json"])["phase"] == "setup"
+    p.phase = "planning"
+    skill = tmp_path / "skill" / "mystyle"
+    skill.mkdir(parents=True)
+    (skill / "r124.py").write_text("SHOTS = [\n    (0.0, s_friend),\n    (1.3, s_group_chats),\n]\n")
+    p.tick()
+    st = json.loads(sent["remixes/uid1/animate/live/rid1/progress.json"])
+    assert st["phase"] == "drawing" and [x["name"] for x in st["shots"]] == ["friend", "group chats"]
+    assert st["shots"][0]["said"] == "You're the friend." and st["shots"][1]["line"] == 1
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    for k in range(0, 6):   # first shot's frames only
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=108x192:d=0.1", "-frames:v", "1",
+                        str(frames / f"{k:05d}.jpg")], check=True)
+    p.tick()
+    st = json.loads(sent["remixes/uid1/animate/live/rid1/progress.json"])
+    assert st["shots"][0]["still"] and not st["shots"][1]["still"] and st["frames"]["done"] == 6
+    assert "remixes/uid1/animate/live/rid1/000.jpg" in sent
