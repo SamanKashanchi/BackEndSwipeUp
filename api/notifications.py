@@ -409,6 +409,8 @@ def run_scheduled_posts(now: datetime) -> int:
             )
             for post in posts:
                 data = post.to_dict() or {}
+                if data.get("autoPost"):
+                    continue  # posts itself through Upload-Post (posting.py), no reminder
                 scheduled = data.get("scheduledAt")
                 if scheduled is None:
                     continue
@@ -426,6 +428,11 @@ def run_scheduled_posts(now: datetime) -> int:
     return sent_total
 
 
+def _run_auto_posts(now: datetime):
+    from posting import run_auto_posts  # Upload-Post queue (posting.py)
+    return run_auto_posts(now)
+
+
 @router.post("/internal/notifications/run")
 def run_notifications(x_cron_secret: str | None = Header(default=None)):
     _check_cron_secret(x_cron_secret)
@@ -437,6 +444,7 @@ def run_notifications(x_cron_secret: str | None = Header(default=None)):
         ("scheduled_posts", run_scheduled_posts),
         ("new_videos", run_new_videos),
         ("daily_nudge", run_daily_nudge),
+        ("auto_posts", _run_auto_posts),
     ):
         try:
             result[name] = job(now)
