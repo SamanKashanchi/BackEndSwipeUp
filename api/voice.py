@@ -24,14 +24,15 @@ POST /voice/library/pick                             turn a library voice into a
 GET  /account/{id}/voice                             the channel's saved voice + speed
 PUT  /account/{id}/voice                             save it {voice_id, speed}
 GET  /account/{id}/projects/{pid}/voiceover          lines: ready / stale / missing
-POST /account/{id}/projects/{pid}/voiceover          generate {voice_id, speed, beats?}
+POST /account/{id}/projects/{pid}/voiceover          generate {voice_id, speed, beats?, style?}
 GET  /account/{id}/projects/{pid}/voiceover/{n}.mp3  one line's audio
 
 Costs are capped per user per day (VOICE_DAILY_CHARS, counted in
 voice_generations) and per hour (VOICE_LINES_PER_HOUR).
 
 Env: ELEVENLABS_API_KEY (routes that generate return 503 without it),
-VOICE_MODEL (default eleven_multilingual_v2), VOICE_BUCKET (default
+VOICE_MODEL ("standard", default eleven_multilingual_v2), VOICE_EXPRESSIVE_MODEL
+("expressive", default eleven_v4), VOICE_BUCKET (default
 reel-swipe-app.firebasestorage.app).
 """
 from __future__ import annotations
@@ -56,7 +57,38 @@ from db import get_pool
 log = logging.getLogger("swipeup.voice")
 router = APIRouter()
 
-MODEL = os.getenv("VOICE_MODEL", "eleven_multilingual_v2")
+MODEL = os.getenv("VOICE_MODEL", "eleven_multilingual_v2")          # "standard"
+EXPRESSIVE_MODEL = os.getenv("VOICE_EXPRESSIVE_MODEL", "eleven_v4")  # "expressive"
+# The user picks one in the Voiceover step. Expressive (Eleven v4) acts out
+# emotion from an [audio tag] in front of each line (from the script's
+# feeling), but has no speed setting and no previous/next text, so speed is
+# applied by us afterwards (ffmpeg atempo) and the word timings are scaled.
+MODELS = {"standard": MODEL, "expressive": EXPRESSIVE_MODEL}
+STYLES = [
+    {"id": "standard", "name": "Standard", "description": "Steady, clear narration"},
+    {"id": "expressive", "name": "Expressive", "description": "Acts out the script's feeling (Eleven v4)"},
+]
+# Script feeling (script.EMOTIONS ids) → the tag put in front of every line.
+EMOTION_TAGS = {
+    "surprised": "curious",
+    "moved": "softly",
+    "inspired": "warmly",
+    "amused": "playful",
+    "excited": "excited",
+    "outraged": "frustrated",
+}
+
+
+def _expressive(model: str) -> bool:
+    return (model or "").startswith(("eleven_v3", "eleven_v4"))
+
+
+def _model(style: str | None) -> str:
+    return MODELS.get(style or "standard", MODEL)
+
+
+def _style_of(model: str | None) -> str:
+    return "expressive" if _expressive(model or "") else "standard"
 BUCKET = os.getenv("VOICE_BUCKET", "reel-swipe-app.firebasestorage.app")
 DAILY_CHARS = int(os.getenv("VOICE_DAILY_CHARS", "20000"))      # ~20 min of audio
 LINES_PER_HOUR = int(os.getenv("VOICE_LINES_PER_HOUR", "120"))
@@ -125,16 +157,52 @@ def _eleven_error(r) -> "VoiceError":
     return VoiceError(502, f"voice generation failed ({status or r.status_code})")
 
 
+def _tag_prefix(emotion: str) -> str:
+    tag = EMOTION_TAGS.get(emotion or "")
+    return f"[{tag}] " if tag else ""
+
+
+def _strip_prefix(align: dict, prefix: str) -> dict:
+    """Drop the audio tag from the timings, so captions only see the script text."""
+    chars = align.get("characters") or []
+    n = len(prefix)
+    if not n or "".join(chars[:n]) != prefix:
+        return align
+    return {k: (v[n:] if isinstance(v, list) and len(v) == len(chars) else v) for k, v in align.items()}
+
+
+def _scale_timings(align: dict, speed: float) -> dict:
+    return {k: ([round(t / speed, 3) for t in v] if k.endswith("_seconds") and isinstance(v, list) else v)
+            for k, v in align.items()}
+
+
+def _atempo(audio: bytes, speed: float) -> bytes:
+    """Speed an mp3 up/down without changing pitch."""
+    import subprocess
+    p = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "mp3", "-i", "pipe:0",
+         "-filter:a", f"atempo={speed:.2f}", "-b:a", "128k", "-f", "mp3", "pipe:1"],
+        input=audio, capture_output=True, timeout=60,
+    )
+    if p.returncode != 0 or not p.stdout:
+        log.error("atempo failed: %s", p.stderr[:300])
+        raise VoiceError(502, "could not change the voice speed")
+    return p.stdout
+
+
 def _elevenlabs_tts(provider_voice_id: str, text: str, speed: float,
-                    previous_text: str = "", next_text: str = "") -> dict:
+                    previous_text: str = "", next_text: str = "",
+                    model: str | None = None, emotion: str = "") -> dict:
     """One line → {audio: bytes, duration: float, alignment: dict}."""
-    body = {
-        "text": text,
-        "model_id": MODEL,
-        "voice_settings": {"stability": 0.5, "similarity_boost": 0.75, "speed": speed},
-    }
-    # Keeps the tone flowing across separately generated lines (not on v3).
-    if not MODEL.startswith("eleven_v3"):
+    model = model or MODEL
+    expressive = _expressive(model)
+    prefix = _tag_prefix(emotion) if expressive else ""
+    settings = {"stability": 0.5, "similarity_boost": 0.75}
+    if not expressive:
+        settings["speed"] = speed
+    body = {"text": prefix + text, "model_id": model, "voice_settings": settings}
+    # Keeps the tone flowing across separately generated lines (not on v3/v4).
+    if not expressive:
         if previous_text:
             body["previous_text"] = previous_text
         if next_text:
@@ -153,11 +221,14 @@ def _elevenlabs_tts(provider_voice_id: str, text: str, speed: float,
     if r.status_code >= 400:
         raise _eleven_error(r)
     data = r.json()
-    align = data.get("alignment") or {}
+    align = _strip_prefix(data.get("alignment") or {}, prefix)
+    audio = base64.b64decode(data["audio_base64"])
+    if expressive and abs(speed - 1.0) > 0.001:
+        audio = _atempo(audio, speed)
+        align = _scale_timings(align, speed)
     ends = align.get("character_end_times_seconds") or []
-    log.info("elevenlabs %s %s chars=%d %.1fs", MODEL, provider_voice_id, len(text), time.monotonic() - t0)
-    return {"audio": base64.b64decode(data["audio_base64"]), "duration": float(ends[-1]) if ends else None,
-            "alignment": align or None}
+    log.info("elevenlabs %s %s chars=%d %.1fs", model, provider_voice_id, len(text), time.monotonic() - t0)
+    return {"audio": audio, "duration": float(ends[-1]) if ends else None, "alignment": align or None}
 
 
 # Every voice reads the SAME line in "Choose a voice", so users compare like
@@ -246,12 +317,12 @@ def _load_project(cur, account_id: str, project_id: str) -> tuple[str, list[dict
 
 def _lines(cur, project_id: str) -> dict[int, dict]:
     cur.execute(
-        "SELECT beat_index, text, voice_id, speed, duration_sec, created_at, storage_path"
+        "SELECT beat_index, text, voice_id, speed, duration_sec, created_at, storage_path, model"
         "  FROM voiceover_lines WHERE project_id = %s",
         (project_id,),
     )
     return {r[0]: {"text": r[1], "voice_id": r[2], "speed": float(r[3]), "duration": r[4],
-                   "created_at": r[5], "storage_path": r[6]} for r in cur.fetchall()}
+                   "created_at": r[5], "storage_path": r[6], "style": _style_of(r[7])} for r in cur.fetchall()}
 
 
 def _saved_voice(cur, account_id: str) -> dict | None:
@@ -274,6 +345,7 @@ def _voiceover_out(cur, account_id: str, project_id: str) -> dict:
             "duration": h["duration"] if h else None,
             "voice_id": h["voice_id"] if h else None,
             "speed": h["speed"] if h else None,
+            "style": h["style"] if h else None,
             "version": h["created_at"].isoformat() if h else None,
         })
     ready = [ln for ln in lines if ln["ready"]]
@@ -344,6 +416,8 @@ def voice_options(account_id: str | None = None, uid: str = Depends(verify_id_to
         "groups": [{"id": "calm", "name": "Calm"}, {"id": "energetic", "name": "Energetic"},
                    {"id": "deep", "name": "Deep"}, {"id": "storyteller", "name": "Storyteller"}],
         "speed": {"min": SPEED_MIN, "max": SPEED_MAX, "default": 1.0},
+        "styles": STYLES,
+        "default_style": "standard",
         "suggest_by_emotion": SUGGEST_BY_EMOTION,
         "default_voice": DEFAULT_VOICE,
         "configured": bool(os.getenv("ELEVENLABS_API_KEY", "").strip()),
@@ -395,6 +469,7 @@ class GenerateBody(BaseModel):
     # Which beats to (re)make. Empty = every line that is missing, stale, or
     # was made with another voice/speed.
     beats: list[int] = Field(default_factory=list, max_length=10)
+    style: str = Field("standard", pattern="^(standard|expressive)$")
 
 
 @router.post("/account/{account_id}/projects/{project_id}/voiceover")
@@ -413,23 +488,36 @@ def generate_voiceover(account_id: str, project_id: str, body: GenerateBody,
             else:
                 todo = [i for i, b in enumerate(beats)
                         if i not in have or have[i]["text"] != b["text"]
-                        or have[i]["voice_id"] != body.voice_id or abs(have[i]["speed"] - speed) > 0.001]
+                        or have[i]["voice_id"] != body.voice_id or abs(have[i]["speed"] - speed) > 0.001
+                        or have[i]["style"] != body.style]
             todo = [i for i in todo if beats[i]["text"]]
             if any(len(beats[i]["text"]) > MAX_LINE_CHARS for i in todo):
                 raise HTTPException(status_code=400, detail="a script line is too long to voice")
             _check_caps(cur, uid, sum(len(beats[i]["text"]) for i in todo))
         conn.commit()
 
-    record_lines(account_id, project_id, uid, preset, body.voice_id, speed, beats, todo)
+    record_lines(account_id, project_id, uid, preset, body.voice_id, speed, beats, todo, style=body.style)
     with get_pool().connection() as conn, conn.cursor() as cur:
         out = _voiceover_out(cur, account_id, project_id)
     return out
 
 
 def record_lines(account_id: str, project_id: str, uid: str, preset: dict, voice_id: str, speed: float,
-                 beats: list[dict], todo: list[int], delete_old: bool = True) -> int:
+                 beats: list[dict], todo: list[int], delete_old: bool = True, style: str | None = None) -> int:
     """Voice beats[i] for i in todo and store them as the project's lines.
-    delete_old=False keeps the replaced mp3s (Studio: an earlier version may still use them)."""
+    delete_old=False keeps the replaced mp3s (Studio: an earlier version may still use them).
+    style None = keep the style the project's lines already use (Studio edits)."""
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT emotion FROM scripts WHERE project_id = %s", (project_id,))
+        r = cur.fetchone()
+        emotion = (r[0] if r else "") or ""
+        if style is None:
+            cur.execute("SELECT model FROM voiceover_lines WHERE project_id = %s ORDER BY created_at DESC LIMIT 1",
+                        (project_id,))
+            m = cur.fetchone()
+            style = _style_of(m[0] if m else None)
+    model = _model(style)
+    extra = {"model": model, "emotion": emotion} if _expressive(model) else {}
     # No DB connection is held while ElevenLabs works.
     made = 0
     for i in todo:
@@ -437,7 +525,7 @@ def record_lines(account_id: str, project_id: str, uid: str, preset: dict, voice
         try:
             res = TTS(preset["provider_voice_id"], text, speed,
                       previous_text=beats[i - 1]["text"] if i > 0 else "",
-                      next_text=beats[i + 1]["text"] if i + 1 < len(beats) else "")
+                      next_text=beats[i + 1]["text"] if i + 1 < len(beats) else "", **extra)
         except VoiceError as exc:
             if made:  # keep what was made; the app shows which lines are still missing
                 log.warning("voiceover %s: stopped after %d lines: %s", project_id, made, exc.detail)
@@ -453,7 +541,7 @@ def record_lines(account_id: str, project_id: str, uid: str, preset: dict, voice
             cur.execute(
                 "INSERT INTO voice_generations (user_id, account_id, project_id, beat_index, voice_id, model, chars)"
                 " VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                (uid, account_id, project_id, i, voice_id, MODEL, len(text)),
+                (uid, account_id, project_id, i, voice_id, model, len(text)),
             )
             cur.execute("SELECT storage_path FROM voiceover_lines WHERE project_id = %s AND beat_index = %s",
                         (project_id, i))
@@ -466,7 +554,7 @@ def record_lines(account_id: str, project_id: str, uid: str, preset: dict, voice
                 "  voice_id = EXCLUDED.voice_id, speed = EXCLUDED.speed, model = EXCLUDED.model,"
                 "  storage_path = EXCLUDED.storage_path, duration_sec = EXCLUDED.duration_sec,"
                 "  alignment = EXCLUDED.alignment, created_at = NOW()",
-                (project_id, i, text, voice_id, speed, MODEL, path, res["duration"],
+                (project_id, i, text, voice_id, speed, model, path, res["duration"],
                  _json(res["alignment"])),
             )
             # The project is now on the Voiceover step.
@@ -479,7 +567,7 @@ def record_lines(account_id: str, project_id: str, uid: str, preset: dict, voice
         if old and old[0] != path and delete_old:
             DELETE(old[0])
         made += 1
-    log.info("voiceover %s: made %d of %d lines (voice=%s speed=%s)", project_id, made, len(todo), voice_id, speed)
+    log.info("voiceover %s: made %d of %d lines (voice=%s speed=%s model=%s)", project_id, made, len(todo), voice_id, speed, model)
     return made
 
 
