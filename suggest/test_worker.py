@@ -83,3 +83,53 @@ def test_clean_summary():
 def test_verdict_has_summary():
     v = worker.Verdict(fits_niche=True, animated=True, reason="r", summary="Doodle money explainers")
     assert v.summary == "Doodle money explainers"
+
+
+def test_summarize_tiktok_groups_by_author():
+    items = [
+        {"inputSource": "q1", "title": "a\nb", "likes": 10, "uploadedAt": 1797525852,
+         "channel": {"username": "Cat.Toons", "name": "Cat", "followers": 5000, "avatar": "av"},
+         "video": {"cover": "c1"}},
+        {"inputSource": "q2", "title": "c", "likes": 30, "uploadedAt": 1797000000,
+         "channel": {"username": "cat.toons", "followers": 5000}, "video": {"cover": "c2"}},
+        {"inputSource": "q1", "title": "d", "likes": 5, "uploadedAt": 1797000000,
+         "channel": {"username": "big", "followers": 900000}},
+        {"inputSource": "q1", "channel": {}},
+    ]
+    got = worker.summarize_tiktok(items)
+    assert [g["handle"] for g in got] == ["cat.toons", "big"]
+    c = got[0]
+    assert c["platform"] == "tiktok" and c["videos"] == 2 and c["median_likes"] == 20
+    assert c["image_url"] == "c1" and c["pic_url"] == "av" and c["source_seed"] == "q1"
+    assert c["last_post_at"].year == 2026 and c["captions"][0] == "a b"
+    assert worker.rule_check(c, NOW) is None
+
+
+def test_summarize_youtube_and_language_rule():
+    items = [
+        {"status": "ok", "similarChannelId": "UC1", "similarChannelUrl": "https://www.youtube.com/@Toon.Guy",
+         "similarChannelName": "Toon Guy", "subscriberCount": 20000, "lastVideoAgeDays": 2,
+         "exampleVideoUrl": "https://www.youtube.com/watch?v=abc123&t=1", "exampleVideoTitle": "My story",
+         "detectedLanguage": "en", "requestedChannel": "@Seed", "relevanceScore": 50},
+        {"status": "ok", "similarChannelId": "UC2", "similarChannelUrl": "https://www.youtube.com/channel/UC2"},
+        {"status": "ok", "similarChannelId": "UC3", "similarChannelUrl": "https://www.youtube.com/@hindi",
+         "subscriberCount": 9000, "lastVideoAgeDays": 1, "detectedLanguage": "hi", "relevanceScore": 90},
+        {"status": "error", "similarChannelId": None},
+    ]
+    got = worker.summarize_youtube(items, NOW)
+    assert [g["handle"] for g in got] == ["hindi", "toon.guy"]
+    t = got[1]
+    assert t["image_url"] == "https://i.ytimg.com/vi/abc123/hqdefault.jpg" and t["source_seed"] == "seed"
+    assert worker.rule_check(t, NOW) is None
+    assert worker.rule_check(got[0], NOW) == "not English"
+
+
+def test_choose_youtube_seeds():
+    used = {"youtube:@a", "tiktok:x"}
+    assert worker.choose_youtube_seeds(["yt1", "a"], ["A", "ig1", "ig2", "ig3", "ig4"], used) == \
+        ["yt1", "ig1", "ig2", "ig3"]
+
+
+def test_clean_searches():
+    assert worker.clean_searches(["#Stick  Figure psychology", "stick figure psychology", "old one", ""],
+                                 ["Old One"], 4) == ["stick figure psychology"]

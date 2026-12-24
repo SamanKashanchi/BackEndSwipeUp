@@ -97,6 +97,20 @@ def parse_niche_ids(raw: str | None) -> list[str]:
     return clean_niche_ids((raw or "").split(","))[:20]
 
 
+def mix_platforms(rows: list[dict]) -> list[dict]:
+    """Within one niche, take one creator per platform in turn (each platform's
+    list keeps its order), so TikTok and YouTube show up next to Instagram."""
+    queues: dict[str, list[dict]] = {}
+    for r in rows:
+        queues.setdefault(r["platform"], []).append(r)
+    out: list[dict] = []
+    while any(queues.values()):
+        for q in queues.values():
+            if q:
+                out.append(q.pop(0))
+    return out
+
+
 def interleave(rows_by_niche: dict[str, list[dict]], order: list[str], limit: int) -> list[dict]:
     """Take one creator per niche in turn (in the order picked) so every niche
     shows up, skipping handles already taken."""
@@ -168,6 +182,7 @@ def suggested_creators(
             "followers": followers, "profile_pic_url": pic,
         })
 
+    by_niche = {n: mix_platforms(rows) for n, rows in by_niche.items()}
     low = [n for n, count, recent, _ in pool_state if count < MIN_POOL and not recent]
     started = bool(low) and request_fill("low pool: " + ",".join(low))
     running = any(count < MIN_POOL and run for _, count, _, run in pool_state)
