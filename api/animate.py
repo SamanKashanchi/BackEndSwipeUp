@@ -17,6 +17,10 @@ PUT    /account/{id}/style       {path}                take in an uploaded zip
 DELETE /account/{id}/style
 POST   /account/{id}/projects/{pid}/animate            queue a render
 GET    /account/{id}/projects/{pid}/animate            latest render (status, step, video_url)
+GET    /animate/me                                     {allowed, admin} for the signed-in user
+GET    /admin/animate-access                           admins: access requests + allow-list
+POST   /admin/animate-access     {who, note}           admins: approve (email or UID)
+DELETE /admin/animate-access/{who}                     admins: take access away
 
 Env: ANIMATE_JOB_NAME (default animate), ANIMATE_DAILY_RUNS (default 10 per user),
 VOICE_BUCKET (shared with voice.py).
@@ -185,6 +189,37 @@ def has_access(cur, uid: str) -> bool:
 NO_ACCESS = "Your own animation skill isn't open for your account yet. Ask us to turn it on."
 
 
+def is_admin(cur, uid: str) -> bool:
+    """animate_access.is_admin (migration 0046). False until that column exists."""
+    email = EMAIL(uid)
+    try:
+        cur.execute("SAVEPOINT adm")
+        cur.execute("SELECT 1 FROM animate_access WHERE is_admin AND (who = %s OR lower(who) = %s)", (uid, email or uid))
+        ok = cur.fetchone() is not None
+        cur.execute("RELEASE SAVEPOINT adm")
+        return ok
+    except Exception as exc:  # column not there yet
+        cur.execute("ROLLBACK TO SAVEPOINT adm")
+        log.info("animate: admin check skipped: %s", exc)
+        return False
+
+
+def _access_requests() -> list[dict]:
+    """People who pressed "Ask for access" on the Animate step (Firestore waitlist,
+    source animate-access; the app writes them, nobody can read them but us)."""
+    from firebase_admin import firestore as fb_firestore
+    out = []
+    for d in fb_firestore.client().collection("waitlist").where("source", "==", "animate-access").stream():
+        v = d.to_dict() or {}
+        at = v.get("createdAt")
+        out.append({"uid": v.get("uid") or "", "email": (v.get("email") or "").strip().lower(),
+                    "account_id": v.get("accountId") or "", "asked_at": at.isoformat() if hasattr(at, "isoformat") else None})
+    return out
+
+
+ACCESS_REQUESTS: Callable = _access_requests
+
+
 # ── routes ───────────────────────────────────────────────────────────────────
 
 class StyleBody(BaseModel):
@@ -343,3 +378,72 @@ def start_animate(account_id: str, project_id: str, uid: str = Depends(verify_id
     except Exception as exc:  # the row stays queued; the next job run picks it up
         log.error("animate job trigger failed for %s: %s: %s", project_id, type(exc).__name__, exc)
     return {"render": _render_out(row)}
+
+
+# ── access admin (one-tap Approve) ───────────────────────────────────────────
+
+@router.get("/animate/me")
+def animate_me(uid: str = Depends(verify_id_token)) -> dict:
+    """Whether this user may use their own skill, and whether they see the Access requests list."""
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        return {"allowed": has_access(cur, uid), "admin": is_admin(cur, uid)}
+
+
+def _need_admin(cur, uid: str) -> None:
+    if not is_admin(cur, uid):
+        raise HTTPException(status_code=403, detail="admins only")
+
+
+@router.get("/admin/animate-access")
+def list_access(uid: str = Depends(verify_id_token)) -> dict:
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        _need_admin(cur, uid)
+        cur.execute("SELECT who, note, created_at, COALESCE(is_admin, FALSE) FROM animate_access ORDER BY created_at DESC")
+        allowed = [{"who": w, "note": n, "added_at": a.isoformat(), "admin": bool(ad)} for w, n, a, ad in cur.fetchall()]
+    keys = {a["who"].lower() for a in allowed}
+    seen, requests = set(), []
+    for r in sorted(ACCESS_REQUESTS(), key=lambda r: r["asked_at"] or "", reverse=True):
+        k = r["email"] or r["uid"]
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        r["approved"] = bool((r["email"] and r["email"] in keys) or (r["uid"] and r["uid"].lower() in keys))
+        requests.append(r)
+    return {"requests": requests, "allowed": allowed}
+
+
+class AccessBody(BaseModel):
+    who: str
+    note: str = ""
+
+
+def _who(raw: str) -> str:
+    w = (raw or "").strip()
+    if "@" in w:
+        w = w.lower()
+    if not w or len(w) > 200 or any(c.isspace() for c in w):
+        raise HTTPException(status_code=400, detail="give an email or a user id")
+    return w
+
+
+@router.post("/admin/animate-access")
+def approve_access(body: AccessBody, uid: str = Depends(verify_id_token)) -> dict:
+    who = _who(body.who)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            _need_admin(cur, uid)
+            cur.execute("INSERT INTO animate_access (who, note) VALUES (%s, %s) ON CONFLICT (who) DO NOTHING", (who, body.note[:200]))
+        conn.commit()
+    log.info("animate access approved for %s by %s", who, uid)
+    return {"who": who, "approved": True}
+
+
+@router.delete("/admin/animate-access/{who}")
+def revoke_access(who: str, uid: str = Depends(verify_id_token)) -> dict:
+    who = _who(who)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            _need_admin(cur, uid)
+            cur.execute("DELETE FROM animate_access WHERE (who = %s OR lower(who) = lower(%s)) AND NOT COALESCE(is_admin, FALSE)", (who, who))
+        conn.commit()
+    return {"who": who, "approved": False}
