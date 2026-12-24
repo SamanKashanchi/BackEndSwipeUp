@@ -133,7 +133,7 @@ def suggested_creators(
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT sc.niche_id, sc.platform, sc.handle, sc.full_name, sc.bio,"
-                "       sc.followers, sc.profile_pic_url"
+                "       sc.followers, sc.profile_pic_url, to_jsonb(sc)->>'summary'"
                 "  FROM suggested_creators sc"
                 "  JOIN preset_niches pn ON pn.niche_id = sc.niche_id AND pn.active"
                 " WHERE sc.niche_id = ANY(%s) AND sc.status = 'approved'"
@@ -161,10 +161,10 @@ def suggested_creators(
         conn.rollback()
 
     by_niche: dict[str, list[dict]] = {}
-    for niche_id, platform, handle, full_name, bio, followers, pic in rows:
+    for niche_id, platform, handle, full_name, bio, followers, pic, summary in rows:
         by_niche.setdefault(niche_id, []).append({
             "niche_id": niche_id, "platform": platform, "handle": handle,
-            "full_name": full_name or "", "bio": bio or "",
+            "full_name": full_name or "", "bio": bio or "", "summary": summary or "",
             "followers": followers, "profile_pic_url": pic,
         })
 

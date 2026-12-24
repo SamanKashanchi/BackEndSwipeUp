@@ -70,3 +70,16 @@ def test_build_prompt_mentions_niche_and_labels():
     s = worker.summarize_profile(_profile(), NOW)
     txt = worker.build_prompt("Psychology", ["psykeeu"], s)
     assert "Niche: Psychology" in txt and "@psykeeu" in txt and "May be a doodle" in txt
+
+
+def test_clean_summary():
+    assert worker.clean_summary('  "Hand-drawn  stick figures\nexplaining psychology."  ') == \
+        "Hand-drawn stick figures explaining psychology"
+    assert worker.clean_summary("") is None
+    assert worker.clean_summary(None) is None
+    assert len(worker.clean_summary("x" * 200)) == 90
+
+
+def test_verdict_has_summary():
+    v = worker.Verdict(fits_niche=True, animated=True, reason="r", summary="Doodle money explainers")
+    assert v.summary == "Doodle money explainers"

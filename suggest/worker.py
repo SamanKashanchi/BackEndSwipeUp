@@ -176,10 +176,18 @@ def rule_check(s: dict, now: datetime | None = None) -> str | None:
 
 # ── Claude judge ─────────────────────────────────────────────────────────────
 
+SUMMARY_RULE = (
+    "what the page posts, for the creator browsing suggestions: one plain line, at most 60 characters, "
+    "naming the visual style and the topic, e.g. 'Hand-drawn stick figures explaining dark psychology'. "
+    "No handle, no follower count, no hype, no emoji, no words like niche, reference, fits or matches"
+)
+
+
 class Verdict(BaseModel):
     fits_niche: bool = Field(description="the page's topic fits the niche")
     animated: bool = Field(description="its videos are animated or drawn (cartoon, doodle, stick figure, illustration, motion graphics), not real people, real footage or photoreal images")
     reason: str = Field(description="one short line why")
+    summary: str = Field(description=SUMMARY_RULE)
 
 
 SYSTEM = (
@@ -247,6 +255,53 @@ class Judge:
             # Not a verdict: leave the page unstored so the next run asks again.
             raise RuntimeError(f"no verdict (stop_reason={resp.stop_reason})")
         return resp.parsed_output
+
+    def summarize(self, handle: str, full_name: str | None, bio: str | None, reason: str | None) -> str | None:
+        resp = self.client.messages.parse(
+            model=MODEL, max_tokens=300,
+            system="You describe Instagram pages that make animated short videos, for creators looking for inspiration.",
+            messages=[{"role": "user", "content": (
+                f"Page: @{handle} ({full_name or '-'})\nBio: {bio or '-'}\n"
+                f"What a reviewer saw in its posts: {reason or '-'}\n\nWrite the summary.")}],
+            output_format=Summary,
+        )
+        p_in, p_out = PRICES.get(MODEL, (0.0, 0.0))
+        self.cost += (resp.usage.input_tokens * p_in + resp.usage.output_tokens * p_out) / 1e6
+        return clean_summary(resp.parsed_output.summary) if resp.parsed_output else None
+
+
+class Summary(BaseModel):
+    summary: str = Field(description=SUMMARY_RULE)
+
+
+def clean_summary(text: str | None) -> str | None:
+    t = " ".join((text or "").split()).strip().strip('"').rstrip(".")
+    return t[:90] or None
+
+
+def backfill_summaries(conn, judge, limit: int = 200) -> int:
+    """Approved pages stored before summaries existed get one from their stored bio + verdict."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT niche_id, handle, full_name, bio, reason FROM suggested_creators"
+                    " WHERE status = 'approved' AND summary IS NULL LIMIT %s", (limit,))
+        rows = cur.fetchall()
+    conn.commit()
+    done = 0
+    for niche_id, handle, full_name, bio, reason in rows:
+        try:
+            text = judge.summarize(handle, full_name, bio, reason)
+        except Exception as exc:  # noqa: BLE001 — try again next run
+            log.warning("summary failed for %s: %s", handle, exc)
+            continue
+        if not text:
+            continue
+        with conn.cursor() as cur:
+            cur.execute("UPDATE suggested_creators SET summary = %s WHERE niche_id = %s AND handle = %s",
+                        (text, niche_id, handle))
+        conn.commit()
+        done += 1
+    log.info("backfilled %s summaries", done)
+    return done
 
 
 # ── storage ──────────────────────────────────────────────────────────────────
@@ -355,12 +410,13 @@ def run_niche(conn, niche_id: str, niche_name: str, judge) -> dict | None:
             stats["checked"] += 1
             fail = rule_check(s, now)
             if fail:
-                status, reason = "rejected", fail
+                status, reason, summary = "rejected", fail, None
             else:
                 try:
                     v = judge(niche_name, own, s)
                     ok = v.fits_niche and v.animated
                     status, reason = ("approved" if ok else "rejected"), v.reason[:300]
+                    summary = clean_summary(v.summary)
                 except Exception as exc:  # noqa: BLE001 — retry next run
                     log.warning("judge failed for %s: %s", s["handle"], exc)
                     continue
@@ -370,16 +426,16 @@ def run_niche(conn, niche_id: str, niche_name: str, judge) -> dict | None:
             with conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO suggested_creators (niche_id, platform, handle, full_name, bio, followers,"
-                    "   profile_pic_url, last_post_at, median_likes, source_seed, status, reason, checked_at)"
-                    " VALUES (%s,'instagram',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())"
+                    "   profile_pic_url, last_post_at, median_likes, source_seed, status, reason, summary, checked_at)"
+                    " VALUES (%s,'instagram',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())"
                     " ON CONFLICT (niche_id, platform, handle) DO UPDATE SET"
                     "   full_name = EXCLUDED.full_name, bio = EXCLUDED.bio, followers = EXCLUDED.followers,"
                     "   profile_pic_url = EXCLUDED.profile_pic_url, last_post_at = EXCLUDED.last_post_at,"
                     "   median_likes = EXCLUDED.median_likes, status = EXCLUDED.status,"
-                    "   reason = EXCLUDED.reason, checked_at = NOW()"
+                    "   reason = EXCLUDED.reason, summary = EXCLUDED.summary, checked_at = NOW()"
                     " WHERE suggested_creators.reason = 'no answer'",
                     (niche_id, s["handle"], s["full_name"], s["bio"], s["followers"], pic,
-                     s["last_post_at"], s["median_likes"], seed_of.get(s["handle"]), status, reason),
+                     s["last_post_at"], s["median_likes"], seed_of.get(s["handle"]), status, reason, summary),
                 )
             conn.commit()
         with conn.cursor() as cur:
@@ -410,10 +466,11 @@ def main() -> int:
         with conn.cursor() as cur:
             todo = niches_to_fill(cur)
         conn.commit()
+        judge = Judge()
+        backfill_summaries(conn, judge)
         if not todo:
             log.info("every niche has %s+ approved suggestions or ran recently", TARGET)
             return 0
-        judge = Judge()
         for niche_id, name, have in todo:
             log.info("filling %s (%s approved)", niche_id, have)
             run_niche(conn, niche_id, name, judge)
