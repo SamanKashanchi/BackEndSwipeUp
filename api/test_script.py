@@ -55,6 +55,8 @@ def client(monkeypatch):
             return script.BuildOut(beats=["IGNORED", "two words", "three more words", "four words here now", "end"])
         if out_type is script.BeatOut:
             return script.BeatOut(text="a brand new beat")
+        if out_type is script.BeatOptionsOut:
+            return script.BeatOptionsOut(options=["one", " ", "two", "three", "four"])
         if out_type is script.HookCheckOut:
             return script.HookCheckOut(slow=True, warning="Starts slow", fixed_line="Why does one text ruin your night?")
     monkeypatch.setattr(script, "CLAUDE", fake)
@@ -68,7 +70,7 @@ BRIEF = {"account_id": "acc1", "video_id": "v1"}
 
 def test_brief_text_has_reel_and_no_niche():
     text = script._brief_text(FAKE_CTX)
-    assert "@recode_mind_" in text and "remakes this Reel" in text
+    assert "@recode_mind_" in text and "best viral script" in text
     assert "Niche" not in text and "examples" not in text
 
 
@@ -195,3 +197,19 @@ def test_usage_cost():
         input_tokens, output_tokens = 1_000_000, 100_000
     p_in, p_out = script.PRICES["claude-sonnet-5-5"]
     assert round((U.input_tokens * p_in + U.output_tokens * p_out) / 1e6, 4) == 3.0
+
+
+def test_beat_options(client):
+    beats = [{"label": l, "text": f"t{n}"} for n, l in enumerate(script.STRUCTURES[0]["beats"])]
+    body = {"brief": BRIEF, "emotion": "moved", "structure": "breakdown", "length_sec": 45, "beats": beats}
+    r = client.post("/script/beat-options", json={**body, "index": 0})
+    assert r.status_code == 200, r.text
+    assert r.json()["options"] == ["one", "two", "three"] and "hooks" in client.calls[-1][0]
+    r = client.post("/script/beat-options", json={**body, "index": 3, "style": "shorter", "exclude": ["old one"]})
+    assert r.status_code == 200 and "shorter" in client.calls[-1][0] and "old one" in client.calls[-1][0]
+
+
+def test_remix_goal_replaces_hard_rule():
+    assert "never its words" not in script.SYSTEM
+    assert "best viral script" in script.SYSTEM
+    assert "## Truth" in script.SYSTEM and "Retention killers" in script.SYSTEM

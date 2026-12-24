@@ -233,7 +233,23 @@ def _sections(text: str) -> dict[str, str]:
     return out
 
 
-SYSTEM = _strip_frontmatter((SKILL_DIR / "SKILL.md").read_text(encoding="utf-8"))
+# saman 12-22: no hard "never use its words" rule for saved Reels. The goal is
+# the best viral script; whatever works in the Reel may stay. Anmol's SKILL.md
+# is left as he wrote it; only its remix section is swapped here.
+REMIX_GOAL = (
+    "## Remixing a saved Reel\n\n"
+    "Your job is the best viral script on this Reel's idea: it grabs attention in the first second and "
+    "viewers instantly see themselves in it. Keep whatever makes the Reel work (its idea, the name it gives "
+    "the thing, its most relatable moments, its payoff) when it is the strongest option, and make everything "
+    "else better. The viewer should leave with something they can use or repeat.\n"
+)
+
+
+def _swap_remix(text: str) -> str:
+    return re.sub(r"## Remixing a saved Reel\n.*?(?=\n## )", REMIX_GOAL, text, count=1, flags=re.S)
+
+
+SYSTEM = _swap_remix(_strip_frontmatter((SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")))
 FEELING_GUIDE = _sections((SKILL_DIR / "feelings.md").read_text(encoding="utf-8"))
 HOOK_GUIDE = _sections((SKILL_DIR / "hooks.md").read_text(encoding="utf-8"))
 STRUCTURE_GUIDE = _sections((SKILL_DIR / "structures.md").read_text(encoding="utf-8"))
@@ -400,7 +416,7 @@ def _brief_text(ctx: dict) -> str:
         f"Caption: {_clean(v['caption'])}\n"
         f"Hashtags: {' '.join('#' + h for h in v['hashtags'][:15])}{said}\n"
         "</reel>\n"
-        "The new video remakes this Reel's idea and feel with all-new words."
+        "Make the best viral script on this Reel's idea."
     )
 
 
@@ -593,6 +609,60 @@ def script_beat(body: BeatBody, uid: str = Depends(verify_id_token)) -> dict:
     result["text"] = text
     result["ai"] = _ai()
     return result
+
+
+class BeatOptionsBody(BeatBody):
+    style: Literal["shorter", "punchier", "simpler", "different"] | None = None
+    exclude: list[str] = Field(default_factory=list, max_length=30)  # options already shown
+
+
+class BeatOptionsOut(BaseModel):
+    options: list[str]
+
+
+STYLE_ASK = {
+    "shorter": "Make each one clearly shorter than the current line.",
+    "punchier": "Make each one punchier: stronger verbs, more tension, a sharper picture.",
+    "simpler": "Make each one simpler: everyday words a 12-year-old gets on first listen.",
+    "different": "Take a clearly different angle from the current line.",
+}
+
+
+@router.post("/script/beat-options")
+def script_beat_options(body: BeatOptionsBody, uid: str = Depends(verify_id_token)) -> dict:
+    """3 alternatives for one line (line 1 = the hook), to pick by tapping in Studio."""
+    assert_account_owner(body.brief.account_id, uid)
+    _rate_limit(uid)
+    ctx = _context(body.brief)
+    emo = EMOTION_BY_ID[body.emotion]
+    labels = _labels(body.structure)
+    i = body.index
+    script = "\n".join(f"{n + 1}. {labels[n]}: {b.text}" for n, b in enumerate(body.beats))
+    style = STYLE_ASK.get(body.style or "", "")
+    avoid = ""
+    if body.exclude:
+        avoid = "\nDo not repeat or closely paraphrase these:\n- " + "\n- ".join(_clean(x, 300) for x in body.exclude[-15:])
+    if i == 0:
+        task = (f"Hook types:\n{_hook_list()}\n{hook_guide(emo['hooks'])}\n\n"
+                f"Write 3 new hooks to replace line 1, one each of these types: {', '.join(emo['hooks'])}. "
+                "Each is max 15 words, under 3 seconds, puts one clear picture in the viewer's head and opens a "
+                "question that the rest of the script (unchanged) answers. Never start with a date, a name or \"studies show\".")
+    else:
+        per_beat = max(5, round(target_words(body.length_sec) / 5))
+        task = (f"{structure_guide(body.structure)}\n"
+                f"Write 3 different versions of line {i + 1} ({labels[i]}), about {per_beat} words each, "
+                "each clearly different from the current one and from each other, flowing from the line before "
+                "and into the line after.")
+    out: BeatOptionsOut = _call(
+        f"{_brief_text(ctx)}\n\nViewers should feel: {emo['name']}.\n{feeling_guide(body.emotion)}\n"
+        f"Current script:\n{script}\n\n{task} {style}{avoid}\nReturn `options`: exactly 3 strings, only the spoken words.",
+        BeatOptionsOut,
+        model=body.model,
+    )
+    opts = [o.strip() for o in out.options if o.strip()][:3]
+    if not opts:
+        raise HTTPException(status_code=502, detail="AI returned no options, try again")
+    return {"options": opts, "ai": _ai()}
 
 
 @router.post("/script/hook-check")

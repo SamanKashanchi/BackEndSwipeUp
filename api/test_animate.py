@@ -154,3 +154,15 @@ def test_only_listed_people(env):
         conn.execute("INSERT INTO animate_access (who) VALUES ('uid1')")
         conn.commit()
     assert c.put("/account/acc1/style", json={"path": "users/uid1/styles/acc1.zip"}).status_code == 200
+
+
+def test_animate_returns_live_progress(env, monkeypatch):
+    c, pid, pool = env[0], env[1], env[4]
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, status, step)"
+                     " VALUES (%s, 'acc1', 'uid1', 'styles/a.zip', 'running', 'x')", (pid,))
+        conn.commit()
+    seen = []
+    monkeypatch.setattr(animate, "GET", lambda p: (seen.append(p), b'{"phase": "drawing", "shots": []}')[1])
+    r = c.get(f"/account/acc1/projects/{pid}/animate").json()["render"]
+    assert r["live"]["phase"] == "drawing" and seen[0].startswith("remixes/uid1/animate/live/")

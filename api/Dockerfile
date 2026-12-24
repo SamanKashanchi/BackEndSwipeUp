@@ -2,7 +2,8 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# psycopg[binary] ships libpq in the wheel — no apt deps needed.
+# psycopg[binary] ships libpq in the wheel. ffmpeg is for the Studio editor (studio.py).
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
