@@ -9,9 +9,18 @@ The voices in the app are OUR presets (table voice_presets: "Calm Narrator"
 behind a preset is one UPDATE, no deploy. Switching provider later = one more
 function next to _elevenlabs_tts.
 
+Library voices: users can also search ElevenLabs' public Voice Library. A
+picked one becomes a voice_presets row (voice_id lib_<id>, groups {library})
+so lines, saved voice and previews work unchanged. Library rows are left out
+of the public preset list; /voice/options?account_id= adds the ones that
+channel uses. Voices with owner-set custom rates are hidden (they cost more).
+
 GET  /voice/options                                  presets, speed range,
                                                      suggested preset per script feeling
 GET  /voice/preview/{voice_id}.mp3                   the voice reading PREVIEW_LINE (made once)
+GET  /voice/library?search=&gender=&page=            search ElevenLabs' public Voice Library
+POST /voice/library/pick                             turn a library voice into a preset row
+                                                     ("lib_<provider id>", groups {library})
 GET  /account/{id}/voice                             the channel's saved voice + speed
 PUT  /account/{id}/voice                             save it {voice_id, speed}
 GET  /account/{id}/projects/{pid}/voiceover          lines: ready / stale / missing
@@ -292,15 +301,42 @@ def _check_caps(cur, uid: str, chars: int) -> None:
         raise HTTPException(status_code=429, detail="too many voiceover takes this hour, try again later")
 
 
+LIBRARY_GROUP = "library"
+_search_hits: dict[str, list[float]] = {}
+SEARCHES_PER_MIN = 30
+
+
+def _account_library_ids(cur, account_id: str) -> set[str]:
+    """Library voices this channel uses: its saved voice and voices of its lines."""
+    cur.execute(
+        "SELECT voice_id FROM account_voices WHERE account_id = %s AND voice_id LIKE 'lib\\_%%'"
+        " UNION SELECT DISTINCT l.voice_id FROM voiceover_lines l JOIN projects p ON p.project_id = l.project_id"
+        "  WHERE p.account_id = %s AND l.voice_id LIKE 'lib\\_%%'",
+        (account_id, account_id),
+    )
+    return {r[0] for r in cur.fetchall()}
+
+
+def _library_desc(v: dict) -> str:
+    parts = [v.get("descriptive"), v.get("accent"), v.get("gender")]
+    out = " · ".join(str(x).replace("_", " ").strip() for x in parts if x and str(x).strip())
+    return out[:80]
+
+
 # ── Routes ───────────────────────────────────────────────────────────────────
 
 @router.get("/voice/options")
-def voice_options(uid: str = Depends(verify_id_token)) -> dict:
+def voice_options(account_id: str | None = None, uid: str = Depends(verify_id_token)) -> dict:
+    if account_id:
+        assert_account_owner(account_id, uid)
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             presets = _presets(cur)
+            mine = _account_library_ids(cur, account_id) if account_id else set()
     voices = []
     for p in presets:
+        if LIBRARY_GROUP in p["groups"] and p["voice_id"] not in mine:
+            continue
         voices.append({k: p[k] for k in ("voice_id", "name", "description", "gender", "groups")}
                       | {"preview": f"/voice/preview/{p['voice_id']}.mp3"})
     return {
@@ -509,3 +545,105 @@ def voice_preview(voice_id: str, uid: str = Depends(verify_id_token)) -> Respons
             conn.commit()
     log.info("voice preview %s made", voice_id)
     return Response(content=res["audio"], media_type="audio/mpeg", headers=headers)
+
+
+# ── Voice Library (ElevenLabs public voices) ─────────────────────────────────
+
+def _library_search(params: dict) -> dict:
+    try:
+        r = httpx.get(f"{ELEVEN}/v1/shared-voices", params=params, headers={"xi-api-key": _key()}, timeout=20)
+    except httpx.HTTPError as exc:
+        log.warning("elevenlabs library search error: %s", exc)
+        raise VoiceError(502, "voice library unreachable, try again")
+    if r.status_code >= 400:
+        raise _eleven_error(r)
+    return r.json()
+
+
+def _library_add(public_owner_id: str, provider_voice_id: str, name: str) -> str | None:
+    """Add a library voice to our ElevenLabs account (needs Voices: Write on the
+    key). Returns the voice id to use, or None if adding failed."""
+    try:
+        r = httpx.post(f"{ELEVEN}/v1/voices/add/{public_owner_id}/{provider_voice_id}",
+                       headers={"xi-api-key": _key()}, json={"new_name": name[:60]}, timeout=20)
+    except (httpx.HTTPError, VoiceError) as exc:
+        log.warning("elevenlabs library add %s failed: %s", provider_voice_id, exc)
+        return None
+    if r.status_code >= 400:
+        log.warning("elevenlabs library add %s: %s %s", provider_voice_id, r.status_code, r.text[:300])
+        return None
+    return (r.json() or {}).get("voice_id") or provider_voice_id
+
+
+LIBRARY_ADD: Callable = _library_add
+LIBRARY_SEARCH: Callable = _library_search
+
+
+@router.get("/voice/library")
+def voice_library(search: str = "", gender: str = "", page: int = 0,
+                  uid: str = Depends(verify_id_token)) -> dict:
+    now = time.monotonic()
+    hits = [t for t in _search_hits.get(uid, []) if now - t < 60]
+    if len(hits) >= SEARCHES_PER_MIN:
+        raise HTTPException(status_code=429, detail="too many searches, wait a minute")
+    _search_hits[uid] = hits + [now]
+    params: dict = {"page_size": 20, "page": max(0, min(int(page), 50)), "include_custom_rates": "false"}
+    if search.strip():
+        params["search"] = search.strip()[:80]
+    if gender in ("male", "female", "neutral"):
+        params["gender"] = gender
+    try:
+        data = LIBRARY_SEARCH(params)
+    except VoiceError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+    voices = []
+    for v in data.get("voices") or []:
+        # Owner-set prices cost more than our plan credits: hide them.
+        if v.get("fiat_rate") is not None or float(v.get("rate") or 1) > 1:
+            continue
+        if not v.get("voice_id") or not v.get("public_owner_id"):
+            continue
+        voices.append({
+            "provider_voice_id": v["voice_id"], "public_owner_id": v["public_owner_id"],
+            "name": (v.get("name") or "Voice")[:40], "description": _library_desc(v),
+            "gender": v.get("gender") or "", "age": v.get("age") or "", "accent": v.get("accent") or "",
+            "use_case": (v.get("use_case") or "").replace("_", " "), "language": v.get("language") or "",
+            "preview_url": v.get("preview_url"), "uses": v.get("cloned_by_count") or 0,
+        })
+    return {"voices": voices, "has_more": bool(data.get("has_more")), "page": params["page"]}
+
+
+class LibraryPick(BaseModel):
+    provider_voice_id: str = Field(..., pattern=r"^[A-Za-z0-9]{10,40}$")
+    public_owner_id: str = Field(..., pattern=r"^[A-Za-z0-9]{10,80}$")
+    name: str = Field(..., min_length=1, max_length=80)
+    description: str = Field("", max_length=200)
+    gender: str = Field("", max_length=20)
+
+
+@router.post("/voice/library/pick")
+def voice_library_pick(body: LibraryPick, uid: str = Depends(verify_id_token)) -> dict:
+    voice_id = f"lib_{body.provider_voice_id}"
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM voice_presets WHERE voice_id = %s", (voice_id,))
+            exists = cur.fetchone() is not None
+    if not exists:
+        provider_id = LIBRARY_ADD(body.public_owner_id, body.provider_voice_id, body.name) or body.provider_voice_id
+        with get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO voice_presets (voice_id, name, description, gender, groups, provider,"
+                    "  provider_voice_id, sort, active)"
+                    " VALUES (%s, %s, %s, %s, %s, 'elevenlabs', %s, 1000, TRUE)"
+                    " ON CONFLICT (voice_id) DO NOTHING",
+                    (voice_id, body.name.strip()[:40], body.description.strip()[:80],
+                     body.gender.strip()[:20], [LIBRARY_GROUP], provider_id),
+                )
+            conn.commit()
+        log.info("library voice %s picked (provider id %s)", voice_id, provider_id)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            p = _preset(cur, voice_id)
+    return {"voice": {k: p[k] for k in ("voice_id", "name", "description", "gender", "groups")}
+            | {"preview": f"/voice/preview/{voice_id}.mp3"}}
