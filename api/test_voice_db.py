@@ -27,8 +27,8 @@ def env(monkeypatch):
     pool.wait()
     store, calls = {}, []
 
-    def tts(pvid, text, speed, previous_text="", next_text=""):
-        calls.append({"pvid": pvid, "text": text, "speed": speed, "prev": previous_text, "next": next_text})
+    def tts(pvid, text, speed, previous_text="", next_text="", **kw):
+        calls.append({"pvid": pvid, "text": text, "speed": speed, "prev": previous_text, "next": next_text, **kw})
         return {"audio": b"MP3:" + text.encode(), "duration": len(text) / 15, "alignment": {"characters": list(text)}}
 
     for mod in (library, voice):
@@ -174,3 +174,21 @@ def test_library_search_pick_and_use(env, monkeypatch):
     assert calls[-1]["pvid"] == "AbCdEfGhIj0123456789"
     bad = dict(pick, provider_voice_id="../etc")
     assert c.post("/voice/library/pick", json=bad).status_code == 422
+
+
+def test_style_choice_and_regenerate_on_change(env):
+    c, pid, store, calls = env
+    out = c.get("/voice/options").json()
+    assert [x["id"] for x in out["styles"]] == ["standard", "expressive"]
+    c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": "calm_narrator", "speed": 1.0})
+    assert len(calls) == 5 and "model" not in calls[0]
+    v = c.post(f"/account/acc1/projects/{pid}/voiceover",
+               json={"voice_id": "calm_narrator", "speed": 1.0, "style": "expressive"}).json()
+    assert len(calls) == 10 and calls[-1]["model"] == voice.EXPRESSIVE_MODEL and calls[-1]["emotion"] == "amused"
+    assert {l["style"] for l in v["lines"]} == {"expressive"}
+    # Studio edit (no style given) keeps expressive.
+    voice.record_lines("acc1", pid, "uid1", {"provider_voice_id": "el_calm_narrator"}, "calm_narrator", 1.0,
+                       BEATS, [0])
+    assert calls[-1]["model"] == voice.EXPRESSIVE_MODEL
+    assert c.post(f"/account/acc1/projects/{pid}/voiceover",
+                  json={"voice_id": "calm_narrator", "speed": 1.0, "style": "loud"}).status_code == 422
