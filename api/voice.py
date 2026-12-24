@@ -66,7 +66,7 @@ EXPRESSIVE_MODEL = os.getenv("VOICE_EXPRESSIVE_MODEL", "eleven_v4")  # "expressi
 MODELS = {"standard": MODEL, "expressive": EXPRESSIVE_MODEL}
 STYLES = [
     {"id": "standard", "name": "Standard", "description": "Steady, clear narration"},
-    {"id": "expressive", "name": "Expressive", "description": "New: acts out the script's feeling (Eleven v4)"},
+    {"id": "expressive", "name": "Expressive", "description": "Acts out the script's feeling (Eleven v4)"},
 ]
 # Script feeling (script.EMOTIONS ids) → the tag put in front of every line.
 EMOTION_TAGS = {
