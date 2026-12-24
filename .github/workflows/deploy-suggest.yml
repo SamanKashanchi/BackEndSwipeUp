@@ -1,0 +1,82 @@
+# Deploys the suggest Cloud Run Job (suggest/) on every push to main that touches it.
+# Keyless auth (Workload Identity Federation) like deploy-animate.yml.
+# DATABASE_URL + ANTHROPIC_API_KEY are copied from the swipeup-api service and
+# APIFY_TOKEN from the orchestrator-acquire job at deploy time (masked in the
+# log), so each key still has one place to change it.
+name: Deploy suggest job
+
+on:
+  push:
+    branches: [main]
+    paths: ["suggest/**", ".github/workflows/deploy-suggest.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-suggest
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  PROJECT: reel-swipe-app
+  REGION: us-central1
+  JOB: suggest
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/1023666874527/locations/global/workloadIdentityPools/github/providers/github
+          service_account: github-deployer@reel-swipe-app.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Read keys from swipeup-api and orchestrator-acquire
+        run: |
+          gcloud run services describe swipeup-api --region "$REGION" --project "$PROJECT" --format=json \
+            | jq '.spec.template.spec.containers[0].env // []' > "$RUNNER_TEMP/apienv.json"
+          gcloud run jobs describe orchestrator-acquire --region "$REGION" --project "$PROJECT" --format=json \
+            | jq '.spec.template.spec.template.spec.containers[0].env // []' > "$RUNNER_TEMP/jobenv.json"
+          : > "$RUNNER_TEMP/env.yaml"; SECRETS=""
+          add() {  # add NAME FILE
+            VAL=$(jq -r --arg n "$1" '.[] | select(.name==$n) | .value // empty' "$2")
+            REF=$(jq -r --arg n "$1" '.[] | select(.name==$n) | .valueFrom.secretKeyRef | select(.!=null) | "\(.name):\(.key)"' "$2")
+            if [ -n "$VAL" ]; then
+              echo "::add-mask::$VAL"; printf '%s: "%s"\n' "$1" "$VAL" >> "$RUNNER_TEMP/env.yaml"
+            elif [ -n "$REF" ]; then
+              SECRETS="${SECRETS:+$SECRETS,}$1=$REF"
+            else
+              echo "$1 not found"; exit 1
+            fi
+          }
+          add DATABASE_URL "$RUNNER_TEMP/apienv.json"
+          add ANTHROPIC_API_KEY "$RUNNER_TEMP/apienv.json"
+          add APIFY_TOKEN "$RUNNER_TEMP/jobenv.json"
+          rm -f "$RUNNER_TEMP/apienv.json" "$RUNNER_TEMP/jobenv.json"
+          echo "SECRETS=$SECRETS" >> "$GITHUB_ENV"
+
+      - name: Deploy job
+        run: |
+          gcloud run jobs deploy "$JOB" --source suggest \
+            --region "$REGION" --project "$PROJECT" \
+            --cpu 1 --memory 1Gi --task-timeout 3600 --max-retries 0 --tasks 1 \
+            --env-vars-file "$RUNNER_TEMP/env.yaml" ${SECRETS:+--set-secrets "$SECRETS"} --quiet
+          rm -f "$RUNNER_TEMP/env.yaml"
+
+      # swipeup-api starts this job when onboarding finds a niche's pool low.
+      - name: Let swipeup-api start the job
+        run: |
+          SA=$(gcloud run services describe swipeup-api --region "$REGION" --project "$PROJECT" --format='value(spec.template.spec.serviceAccountName)')
+          [ -n "$SA" ] || SA="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')-compute@developer.gserviceaccount.com"
+          gcloud run jobs add-iam-policy-binding "$JOB" --region "$REGION" --project "$PROJECT" \
+            --member "serviceAccount:$SA" --role roles/run.invoker --quiet
+
+      # Fill every niche's pool once right after deploy.
+      - name: First fill
+        run: gcloud run jobs execute "$JOB" --region "$REGION" --project "$PROJECT" --async --quiet
