@@ -89,6 +89,12 @@ SCRIPT = [
 ]
 
 
+def test_real_claude_client_builds():
+    """The real SDK must accept our settings (an httpx.Timeout broke it in prod, 12-24)."""
+    c = worker.claude_client(worker.Api("tok", "http://api.test"))
+    assert str(c.base_url).startswith(worker.API_URL + "/sandbox") and c.api_key == "tok"
+
+
 class FakeClient:
     def __init__(self, script=None):
         self.script = script or SCRIPT

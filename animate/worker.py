@@ -398,11 +398,16 @@ class CannotDo(Exception):
     """The edit agent said the request can't be done (shown to the creator)."""
 
 
+def claude_client(api):
+    """Anthropic SDK pointed at swipeup-api's proxy. Plain-number timeout: the SDK
+    runs on its own httpx fork and refuses an httpx.Timeout object."""
+    return anthropic.Anthropic(base_url=f"{API_URL}/sandbox", api_key=api.token, max_retries=3, timeout=900.0)
+
+
 def run_agent(api, rid, system_text: str, first: str, tools=None, max_minutes: float = MAX_MINUTES, max_turns: int = MAX_TURNS,
               model: str = MODEL) -> str:
     # Claude goes through swipeup-api: it adds the key, sets the model and stops at the cost cap.
-    client = anthropic.Anthropic(base_url=f"{API_URL}/sandbox", api_key=api.token, max_retries=3,
-                                 timeout=httpx.Timeout(900, connect=20))
+    client = claude_client(api)
     ctx = {"api": api, "rid": rid, "done": None, "cannot": None, "edit": tools is not None and tools is not TOOLS}
     messages = [{"role": "user", "content": [{"type": "text", "text": first}]}]
     usage = {"in": 0, "out": 0, "cost": 0.0}
