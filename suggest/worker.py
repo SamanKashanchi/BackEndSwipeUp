@@ -237,14 +237,15 @@ class Judge:
             content.append(img)
         content.append({"type": "text", "text": build_prompt(niche_name, examples, s)})
         resp = self.client.messages.parse(
-            model=MODEL, max_tokens=300, system=SYSTEM,
+            model=MODEL, max_tokens=800, system=SYSTEM,
             messages=[{"role": "user", "content": content}],
             output_format=Verdict,
         )
         p_in, p_out = PRICES.get(MODEL, (0.0, 0.0))
         self.cost += (resp.usage.input_tokens * p_in + resp.usage.output_tokens * p_out) / 1e6
         if resp.parsed_output is None:
-            return Verdict(fits_niche=False, animated=False, reason="no answer")
+            # Not a verdict: leave the page unstored so the next run asks again.
+            raise RuntimeError(f"no verdict (stop_reason={resp.stop_reason})")
         return resp.parsed_output
 
 
@@ -319,7 +320,9 @@ def run_niche(conn, niche_id: str, niche_name: str, judge) -> dict | None:
                     "   AND used_as_seed_at IS NULL ORDER BY followers DESC NULLS LAST LIMIT %s",
                     (niche_id, EXTRA_SEEDS_FROM_POOL))
         pool_seeds = [r[0] for r in cur.fetchall()]
-        cur.execute("SELECT handle FROM suggested_creators WHERE niche_id = %s", (niche_id,))
+        # Pages the first deploy stored as "no answer" were never judged: check them again.
+        cur.execute("SELECT handle FROM suggested_creators WHERE niche_id = %s"
+                    "   AND reason IS DISTINCT FROM 'no answer'", (niche_id,))
         known = {r[0] for r in cur.fetchall()} | set(own)
         seeds = choose_seeds(own, used, pool_seeds)
         cur.execute("INSERT INTO suggest_runs (niche_id, seeds) VALUES (%s, %s) RETURNING run_id",
@@ -369,7 +372,12 @@ def run_niche(conn, niche_id: str, niche_name: str, judge) -> dict | None:
                     "INSERT INTO suggested_creators (niche_id, platform, handle, full_name, bio, followers,"
                     "   profile_pic_url, last_post_at, median_likes, source_seed, status, reason, checked_at)"
                     " VALUES (%s,'instagram',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())"
-                    " ON CONFLICT (niche_id, platform, handle) DO NOTHING",
+                    " ON CONFLICT (niche_id, platform, handle) DO UPDATE SET"
+                    "   full_name = EXCLUDED.full_name, bio = EXCLUDED.bio, followers = EXCLUDED.followers,"
+                    "   profile_pic_url = EXCLUDED.profile_pic_url, last_post_at = EXCLUDED.last_post_at,"
+                    "   median_likes = EXCLUDED.median_likes, status = EXCLUDED.status,"
+                    "   reason = EXCLUDED.reason, checked_at = NOW()"
+                    " WHERE suggested_creators.reason = 'no answer'",
                     (niche_id, s["handle"], s["full_name"], s["bio"], s["followers"], pic,
                      s["last_post_at"], s["median_likes"], seed_of.get(s["handle"]), status, reason),
                 )
