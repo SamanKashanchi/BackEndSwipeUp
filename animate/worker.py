@@ -1,33 +1,30 @@
 """animate — Cloud Run Job that turns a Studio project into an MP4 with the channel's own animation skill.
 
-One execution = one render. swipeup-api (api/animate.py) inserts a queued row in
-`renders` and starts this job; the job claims the oldest queued row
-(FOR UPDATE SKIP LOCKED), so parallel executions never take the same render.
+LOCKED IN (migration 0047, api/sandbox.py, cloud-setup.sh): this job runs code a
+creator uploaded, so it has no database URL, no Claude key, a Google service
+account without any rights, and a network that only reaches Google's own
+addresses (no internet). swipeup-api starts one execution per USER with a
+ticket in SANDBOX_TOKEN. With it the job can only claim that user's queued
+renders, ask Claude through swipeup-api (model and cost cap set there), fetch
+its inputs and upload its outputs through signed URLs.
 
-Steps:
- 1. Download the channel's skill zip (renders.style_path) → /work/skill
- 2. Build the inputs from Studio: script.txt, voice.wav (all voiceover lines
-    joined) and words.json ([start, end, word] from ElevenLabs timings) → /work/input
- 3. Run Claude as an agent with bash / file / image tools inside this container.
-    It reads SKILL.md and follows it, exactly like the creator does on their own
-    computer, and writes /work/output/final.mp4.
- 4. Upload the MP4 (remixes/{uid}/animate/{render_id}.mp4, same public-read
-    rule as Remixer exports), keep the work files (renders/{render_id}/work.zip,
-    private), mark the render done and the project exported.
+Steps per render:
+ 1. POST /sandbox/claim → the render + signed URLs for the skill zip, voice lines,
+    (for edits) the parent's work files and video.
+ 2. Download the skill → /work/skill; build script.txt, voice.wav, words.json → /work/input
+ 3. Run Claude as an agent with bash / file / image tools. The agent's shell runs
+    as an unprivileged user without this process's env. It reads SKILL.md and
+    writes /work/output/final.mp4.
+ 4. Upload final.mp4 + work.zip (code/plans, for later edits) and POST /sandbox/finish.
 
-The agent's shell runs WITHOUT this job's env and as an unprivileged user (uid 10001),
-so it can't read DATABASE_URL / the API key from /proc either. NOT a full sandbox:
-it still has network (incl. the metadata server). Who may run skills is limited by
-animate_access (migration 0041) until the job gets its own locked-down sandbox.
+Chat edits (migration 0043): a render with parent_id restores the parent's work
+files and changes only what the creator asked; the parent's timeline cuts are
+put back on top (edited.mp4). After its work the execution waits up to
+ANIMATE_LINGER_SECONDS for more edits from the same user.
 
-Chat edits (migration 0043, api/studio.py): a render with parent_id is an edit.
-It restores the parent's work files, rebuilds the inputs, and Claude changes
-only the visuals / sound effects the user asked for, re-renders, and answers in
-one line (renders.reply). The parent's timeline cuts are applied on top.
-
-Env: DATABASE_URL, ANTHROPIC_API_KEY (required); ANIMATE_MODEL (default claude-opus-5-5),
-VOICE_BUCKET, ANIMATE_MAX_MINUTES (default 50), ANIMATE_MAX_TURNS (default 160),
-ANIMATE_EDIT_MODEL (chat edits, default claude-sonnet-5-6). Cost estimate uses PRICES below.
+Env: SANDBOX_TOKEN (set per execution by swipeup-api), SWIPEUP_API_URL,
+ANIMATE_MAX_MINUTES (50), ANIMATE_MAX_TURNS (160), ANIMATE_EDIT_MAX_MINUTES (20),
+ANIMATE_EDIT_MAX_TURNS (60), ANIMATE_LINGER_SECONDS (600).
 """
 from __future__ import annotations
 
@@ -47,13 +44,14 @@ import zipfile
 from pathlib import Path
 
 import anthropic
-import psycopg
+import httpx
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("animate")
 
-BUCKET = os.getenv("VOICE_BUCKET", "reel-swipe-app.firebasestorage.app")
-MODEL = os.getenv("ANIMATE_MODEL", "claude-opus-5-5")
+BUCKET = os.getenv("VOICE_BUCKET", "reel-swipe-app.firebasestorage.app")   # only for public video URLs in the live storyboard
+API_URL = os.getenv("SWIPEUP_API_URL", "https://swipeup-api-evjvpogc2q-uc.a.run.app").rstrip("/")
+MODEL = os.getenv("ANIMATE_MODEL", "claude-opus-5-5")   # the server decides; this is only a label
 MAX_MINUTES = float(os.getenv("ANIMATE_MAX_MINUTES", "50"))
 MAX_TURNS = int(os.getenv("ANIMATE_MAX_TURNS", "160"))
 EDIT_MAX_MINUTES = float(os.getenv("ANIMATE_EDIT_MAX_MINUTES", "20"))
@@ -62,54 +60,70 @@ EDIT_MAX_TURNS = int(os.getenv("ANIMATE_EDIT_MAX_TURNS", "60"))
 # (a new execution needs ~1.5 min to start). Others exit. Studio opening starts one.
 LINGER_SECONDS = float(os.getenv("ANIMATE_LINGER_SECONDS", "600"))
 TASK_TIMEOUT = float(os.getenv("ANIMATE_TASK_TIMEOUT", "3600"))
-LINGER_LOCK = 774201
 EDIT_MODEL = os.getenv("ANIMATE_EDIT_MODEL", "claude-sonnet-5-6")
 # $ per million tokens (input, output); cache writes 1.25x input, cache reads 0.05x input.
 PRICES = {"claude-opus-5-6": (4, 20), "claude-opus-5-5": (4, 20), "claude-sonnet-5-6": (2, 10), "claude-sonnet-5-5": (2, 10)}
 WORK = Path(os.getenv("ANIMATE_WORK", "/work"))
 
 
-# ── storage ──────────────────────────────────────────────────────────────────
+# ── swipeup-api (the only thing this job can talk to) ────────────────────────
 
-def _bucket():
-    from google.cloud import storage
-    return storage.Client().bucket(BUCKET)
+class Api:
+    """Calls swipeup-api's /sandbox routes with this execution's ticket."""
 
+    def __init__(self, token: str, base: str = API_URL, transport=None):
+        self.token, self.base = token, base
+        self.http = httpx.Client(timeout=httpx.Timeout(120, connect=20), transport=transport)
 
-# ── db ───────────────────────────────────────────────────────────────────────
+    def post(self, path: str, body: dict | None = None, tries: int = 4) -> dict:
+        for k in range(tries):
+            try:
+                r = self.http.post(f"{self.base}/sandbox/{path}", json=body or {}, headers={"Authorization": f"Bearer {self.token}"})
+                if r.status_code < 500:
+                    r.raise_for_status()
+                    return r.json()
+                log.warning("api %s: HTTP %s", path, r.status_code)
+            except httpx.TransportError as exc:
+                log.warning("api %s: %s", path, exc)
+            time.sleep(2 * (k + 1))
+        raise RuntimeError(f"swipeup-api {path} not reachable")
 
-def db():
-    return psycopg.connect(os.environ["DATABASE_URL"], autocommit=True, prepare_threshold=None)
+    def claim(self, edits_only: bool = False):
+        return self.post("claim", {"edits_only": edits_only}).get("render")
 
+    def step(self, note: str) -> None:
+        try:
+            self.post("step", {"step": note[:200]}, tries=1)
+        except Exception as exc:  # progress is best effort
+            log.warning("step update failed: %s", exc)
 
-def claim(conn, edits_only: bool = False):
-    with conn.cursor() as cur:
-        # a render left 'running' by a crashed execution is failed after 75 min
-        cur.execute("UPDATE renders SET status = 'failed', error = 'timed out', finished_at = NOW()"
-                    " WHERE status = 'running' AND started_at < NOW() - INTERVAL '75 minutes'")
-        cur.execute(
-            "UPDATE renders SET status = 'running', started_at = NOW(), step = 'Starting',"
-            " model = CASE WHEN parent_id IS NULL THEN %s ELSE %s END"
-            " WHERE render_id = (SELECT render_id FROM renders WHERE status = 'queued'" + (" AND parent_id IS NOT NULL" if edits_only else "") + " ORDER BY created_at"
-            "                    FOR UPDATE SKIP LOCKED LIMIT 1)"
-            " RETURNING render_id, project_id, account_id, user_id, style_path, parent_id, instruction, at_sec, kind, changes",
-            (MODEL, EDIT_MODEL),
-        )
-        return cur.fetchone()
+    def live(self, name: str, data: bytes) -> None:
+        self.post("live", {"name": name, "data_b64": base64.b64encode(data).decode()}, tries=1)
 
+    def upload(self, name: str, path: Path) -> None:
+        u = self.post("upload-url", {"name": name})
+        with open(path, "rb") as f:
+            r = self.http.put(u["url"], content=f, timeout=600, headers={
+                "Content-Type": u["content_type"], "x-goog-content-length-range": f"0,{u['max_bytes']}"})
+        r.raise_for_status()
 
-def set_step(conn, rid, step: str) -> None:
-    try:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE renders SET step = %s WHERE render_id = %s", (step[:200], rid))
-    except Exception as exc:  # progress is best effort
-        log.warning("step update failed: %s", exc)
+    def download(self, url: str, dest: Path) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self.http.stream("GET", url, timeout=600) as r:
+            r.raise_for_status()
+            with open(dest, "wb") as f:
+                for chunk in r.iter_bytes(1 << 20):
+                    f.write(chunk)
+        return dest
 
+    def finish(self, ok: bool, reply: str = "", error: str = "", cuts: bool = False) -> None:
+        self.post("finish", {"ok": ok, "reply": reply[:500], "error": error[:500], "cuts": cuts})
 
-def set_usage(conn, rid, usage: dict) -> None:
-    with conn.cursor() as cur:
-        cur.execute("UPDATE renders SET input_tokens = %s, output_tokens = %s, cost_usd = %s WHERE render_id = %s",
-                    (usage["in"], usage["out"], round(usage["cost"], 3), rid))
+    def bye(self) -> None:
+        try:
+            self.post("bye", tries=1)
+        except Exception:
+            pass
 
 
 # ── inputs ───────────────────────────────────────────────────────────────────
@@ -159,21 +173,15 @@ def words_from_alignment(align: dict, offset: float) -> list[list]:
     return out
 
 
-def build_inputs(conn, project_id, inp: Path) -> dict:
+def build_inputs(api, spec: dict, inp: Path) -> dict:
     inp.mkdir(parents=True, exist_ok=True)
-    with conn.cursor() as cur:
-        cur.execute("SELECT beats FROM scripts WHERE project_id = %s", (project_id,))
-        beats = (cur.fetchone() or [None])[0] or []
-        cur.execute("SELECT beat_index, text, storage_path, alignment FROM voiceover_lines WHERE project_id = %s ORDER BY beat_index",
-                    (project_id,))
-        lines = cur.fetchall()
+    beats, lines = spec.get("beats") or [], spec.get("lines") or []
     if not lines:
         raise RuntimeError("no voiceover lines")
-    b = _bucket()
     parts, words_disp, offset = [], [], 0.0
-    for idx, text, path, align in lines:
-        mp3 = inp / f"line{idx:02d}.mp3"
-        b.blob(path).download_to_filename(str(mp3))
+    for ln in lines:
+        idx, align = ln["beat_index"], ln.get("alignment")
+        mp3 = api.download(ln["url"], inp / f"line{idx:02d}.mp3")
         wav = inp / f"line{idx:02d}.wav"
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(mp3), "-ac", "1", "-ar", "44100", str(wav)], check=True)
         if isinstance(align, str):
@@ -192,7 +200,7 @@ def build_inputs(conn, project_id, inp: Path) -> dict:
     words = [[s, e, re.sub(r"[^\w']+", "", w.lower())] for s, e, w in words_disp]
     (inp / "words.json").write_text(json.dumps(words))
     (inp / "words_display.json").write_text(json.dumps(words_disp))
-    script = " ".join((t or "").strip() for _, t, _, _ in lines)
+    script = " ".join((ln.get("text") or "").strip() for ln in lines)
     (inp / "script.txt").write_text(script + "\n")
     (inp / "beats.json").write_text(json.dumps(beats, ensure_ascii=False, indent=1))
     return {"duration": round(offset, 2), "words": len(words)}
@@ -365,7 +373,7 @@ def run_tool(name: str, args: dict, ctx: dict):
         buf = io.BytesIO(); im.save(buf, "JPEG", quality=85)
         return [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(buf.getvalue()).decode()}}]
     if name == "progress":
-        set_step(ctx["conn"], ctx["rid"], args.get("note", "")); return "ok"
+        ctx["api"].step(args.get("note", "")); return "ok"
     if name == "done":
         if ctx.get("edit") and not (WORK / "output" / "final.mp4").exists():
             return "error: /work/output/final.mp4 does not exist yet. Render it first."
@@ -390,10 +398,12 @@ class CannotDo(Exception):
     """The edit agent said the request can't be done (shown to the creator)."""
 
 
-def run_agent(conn, rid, system_text: str, first: str, tools=None, max_minutes: float = MAX_MINUTES, max_turns: int = MAX_TURNS,
+def run_agent(api, rid, system_text: str, first: str, tools=None, max_minutes: float = MAX_MINUTES, max_turns: int = MAX_TURNS,
               model: str = MODEL) -> str:
-    client = anthropic.Anthropic()
-    ctx = {"conn": conn, "rid": rid, "done": None, "cannot": None, "edit": tools is not None and tools is not TOOLS}
+    # Claude goes through swipeup-api: it adds the key, sets the model and stops at the cost cap.
+    client = anthropic.Anthropic(base_url=f"{API_URL}/sandbox", api_key=api.token, max_retries=3,
+                                 timeout=httpx.Timeout(900, connect=20))
+    ctx = {"api": api, "rid": rid, "done": None, "cannot": None, "edit": tools is not None and tools is not TOOLS}
     messages = [{"role": "user", "content": [{"type": "text", "text": first}]}]
     usage = {"in": 0, "out": 0, "cost": 0.0}
     t0 = time.monotonic()
@@ -406,14 +416,18 @@ def run_agent(conn, rid, system_text: str, first: str, tools=None, max_minutes: 
         if left < 8 and turn % 5 == 0:
             messages[-1]["content"].append({"type": "text", "text": f"[{left:.0f} minutes left: finish the render and call done now.]"})
         _move_cache_mark(messages)
-        with client.messages.stream(model=model, max_tokens=32000, system=system, tools=tools, messages=messages) as stream:
-            msg = stream.get_final_message()
+        try:
+            with client.messages.stream(model=model, max_tokens=32000, system=system, tools=tools, messages=messages) as stream:
+                msg = stream.get_final_message()
+        except anthropic.APIStatusError as exc:
+            if exc.status_code == 402:
+                raise RuntimeError("this video used up its AI budget") from exc
+            raise
         u = msg.usage
         cin = (u.input_tokens or 0); cw = getattr(u, "cache_creation_input_tokens", 0) or 0; cr = getattr(u, "cache_read_input_tokens", 0) or 0
         usage["in"] += cin + cw + cr; usage["out"] += u.output_tokens or 0
         p_in, p_out = PRICES.get(model, (4, 20))
         usage["cost"] += (cin * p_in + cw * p_in * 1.25 + cr * p_in * 0.05 + (u.output_tokens or 0) * p_out) / 1e6
-        set_usage(conn, rid, usage)
         messages.append({"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in msg.content]})
         calls = [b for b in msg.content if b.type == "tool_use"]
         if not calls:
@@ -439,36 +453,41 @@ def run_agent(conn, rid, system_text: str, first: str, tools=None, max_minutes: 
 
 # ── main ─────────────────────────────────────────────────────────────────────
 
-def finish_upload(conn, rid, uid, project_id) -> str:
+def _inside_work(p: Path) -> bool:
+    """A real file under /work (the skill's code could plant symlinks to elsewhere)."""
+    try:
+        return not p.is_symlink() and p.resolve().is_relative_to(WORK.resolve())
+    except OSError:
+        return False
+
+
+def finish_upload(api) -> None:
     out = WORK / "output" / "final.mp4"
-    if not out.exists() or out.stat().st_size < 10000:
+    if not out.exists() or not _inside_work(out) or out.stat().st_size < 10000:
         raise RuntimeError("no final.mp4 was made")
     if out.stat().st_size > 80 * 1024 * 1024:  # keep downloads sane
         small = WORK / "output" / "final_small.mp4"
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(out), "-c:v", "libx264", "-crf", "23", "-preset", "veryfast",
                         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(small)], check=True)
         out = small
-    path = f"remixes/{uid}/animate/{rid}.mp4"
-    b = _bucket()
-    b.blob(path).upload_from_filename(str(out), content_type="video/mp4")
-    # keep the work files (code, plan, mix) for debugging; skip frames, audio and the skill itself
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+    api.upload("final.mp4", out)
+    # keep the work files (code, plan, mix) for later edits; skip frames, audio and the skill itself
+    zpath = WORK / "tmp" / "work.zip"
+    zpath.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in WORK.rglob("*"):
             rel = p.relative_to(WORK)
-            if p.is_file() and p.suffix in (".py", ".json", ".txt", ".md", ".sh", ".js", ".html") and rel.parts[0] not in ("home", "tmp", "output") \
-                    and p.stat().st_size < 2_000_000:
+            if p.suffix in (".py", ".json", ".txt", ".md", ".sh", ".js", ".html") and rel.parts[0] not in ("home", "tmp", "output") \
+                    and _inside_work(p) and p.is_file() and p.stat().st_size < 2_000_000:
                 zf.write(p, str(rel))
-    b.blob(f"renders/{rid}/work.zip").upload_from_string(buf.getvalue(), content_type="application/zip")
-    return path
+    api.upload("work.zip", zpath)
 
 
-def restore_work(parent_id) -> None:
+def restore_work(api, parent: dict) -> None:
     """Unpack the parent render's work files into /work, over the fresh skill
     (skills like Anmol's keep the per-video code, rNNN.py, inside the skill
     folder). Input/output are rebuilt, not restored."""
-    data = _bucket().blob(f"renders/{parent_id}/work.zip").download_as_bytes()
-    zf = zipfile.ZipFile(io.BytesIO(data))
+    zf = zipfile.ZipFile(api.download(parent["work_url"], WORK / "tmp" / "prev_work.zip"))
     for i in zf.infolist():
         n = i.filename
         parts = n.split("/")
@@ -480,15 +499,11 @@ def restore_work(parent_id) -> None:
             shutil.copyfileobj(src, out)
 
 
-def fetch_previous(conn, parent_id) -> Path:
+def fetch_previous(api, parent: dict) -> Path:
     """The parent's uncut video, so an edit can re-render one shot and splice it in."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT video_path FROM renders WHERE render_id = %s", (parent_id,))
-        path = cur.fetchone()[0]
-    dest = WORK / "prev" / "final.mp4"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _bucket().blob(path).download_to_filename(str(dest))
-    return dest
+    if not parent.get("video_url"):
+        raise RuntimeError("the earlier video is missing")
+    return api.download(parent["video_url"], WORK / "prev" / "final.mp4")
 
 
 def video_fps(path: Path) -> float:
@@ -604,11 +619,8 @@ class Progress:
             self.words, beats = [], []
         self.lines = [b.get("text", "") for b in beats if isinstance(b, dict)]
 
-    @staticmethod
-    def _upload(path: str, data: bytes, ctype: str) -> None:
-        blob = _bucket().blob(path)
-        blob.cache_control = "no-store"
-        blob.upload_from_string(data, content_type=ctype)
+    def _upload(self, path: str, data: bytes, ctype: str) -> None:
+        raise RuntimeError("no uploader")   # process() passes api.live
 
     def url(self, name: str) -> str:
         from urllib.parse import quote
@@ -730,38 +742,9 @@ class Progress:
             log.warning("progress tick failed: %s", exc)
 
 
-def restore_inputs(conn, project_id, parent_id) -> None:
-    """A script/voice change failed: the shown video is still the parent, so put its script + voiceover back."""
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT inputs FROM renders WHERE render_id = %s", (parent_id,))
-            row = cur.fetchone()
-            snap = row[0] if row else None
-            if not snap:
-                return
-            cur.execute("UPDATE scripts SET beats = %s, hook_line = %s, updated_at = NOW() WHERE project_id = %s",
-                        (json.dumps(snap["beats"]), snap.get("hook_line"), project_id))
-            cur.execute("DELETE FROM voiceover_lines WHERE project_id = %s", (project_id,))
-            for ln in snap["lines"]:
-                cur.execute("INSERT INTO voiceover_lines (project_id, beat_index, text, voice_id, speed, model, storage_path, duration_sec, alignment)"
-                            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)",
-                            (project_id, ln["beat_index"], ln["text"], ln["voice_id"], ln["speed"], ln["model"], ln["storage_path"],
-                             ln["duration_sec"], json.dumps(ln["alignment"]) if ln["alignment"] is not None else None))
-    except Exception as exc:
-        log.error("could not restore inputs of %s: %s", parent_id, exc)
-
-
-def previous_words(conn, parent_id) -> list:
-    """Word timings of the voiceover the parent video was made with (from renders.inputs)."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT inputs FROM renders WHERE render_id = %s", (parent_id,))
-        row = cur.fetchone()
-    snap = row[0] if row else None
-    out, offset = [], 0.0
-    for ln in (snap or {}).get("lines", []):
-        al = ln.get("alignment") or {}
-        out += words_from_alignment(al, offset)
-        offset += float(ln.get("duration_sec") or 0)
+def previous_words(parent: dict) -> list:
+    """Word timings of the voiceover the parent video was made with (the server reads renders.inputs)."""
+    out = parent.get("prev_words") or []
     prev = WORK / "input_prev"
     prev.mkdir(parents=True, exist_ok=True)
     (prev / "words_display.json").write_text(json.dumps(out))
@@ -804,20 +787,6 @@ Do this:
 Be fast and cheap: aim for about 10 tool calls. If the change can't work (for example the code can't be found), call cannot with a short reason. You have at most {int(EDIT_MAX_MINUTES)} minutes."""
 
 
-def edit_history(conn, parent_id) -> list:
-    """(instruction, reply) of the earlier chat edits this one builds on, oldest first."""
-    out, cur_id = [], parent_id
-    with conn.cursor() as cur:
-        for _ in range(50):
-            cur.execute("SELECT parent_id, instruction, reply FROM renders WHERE render_id = %s", (cur_id,))
-            row = cur.fetchone()
-            if row is None or row[0] is None:
-                break
-            out.append((row[1] or "", row[2] or "done"))
-            cur_id = row[0]
-    return out[::-1]
-
-
 def words_near(inp: Path, at_sec, span: float = 2.0) -> str:
     if at_sec is None:
         return ""
@@ -846,53 +815,52 @@ def cut_video(src: Path, dst: Path, segments: list) -> None:
     subprocess.run(cmd, check=True, capture_output=True)
 
 
-def carry_cuts(conn, rid, uid, parent_id, video_path: str) -> None:
-    """Put the parent's timeline cuts on top of the new video."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT edit_segments FROM renders WHERE render_id = %s", (parent_id,))
-        row = cur.fetchone()
-    segments = row[0] if row else None
+def carry_cuts(api, parent: dict) -> bool:
+    """Put the parent's timeline cuts on top of the new video (uploaded as edited.mp4)."""
+    segments = parent.get("edit_segments")
     if isinstance(segments, str):
         segments = json.loads(segments)
     if not segments:
-        return
-    src = WORK / "output" / "carry_src.mp4"
-    _bucket().blob(video_path).download_to_filename(str(src))
-    dst = WORK / "output" / "carry_cut.mp4"
+        return False
+    src = WORK / "output" / "final_small.mp4"
+    if not src.exists():
+        src = WORK / "output" / "final.mp4"
+    dst = WORK / "tmp" / "carry_cut.mp4"
     cut_video(src, dst, segments)
-    path = f"remixes/{uid}/animate/{rid}-edit.mp4"
-    _bucket().blob(path).upload_from_filename(str(dst), content_type="video/mp4")
-    with conn.cursor() as cur:
-        cur.execute("UPDATE renders SET edit_segments = %s, edited_path = %s, edited_at = NOW() WHERE render_id = %s",
-                    (json.dumps(segments), path, rid))
+    api.upload("edited.mp4", dst)
+    return True
 
 
 def main() -> int:
-    conn = db()
+    token = os.environ.get("SANDBOX_TOKEN")
+    if not token:
+        log.error("no SANDBOX_TOKEN: this job is started by swipeup-api, one execution per user")
+        return 0
+    api = Api(token)
     try:
-        return _main(conn)
+        return _main(api)
     finally:
-        conn.close()   # releases the linger lock
+        api.bye()
 
 
-def _main(conn) -> int:
+def _main(api) -> int:
     t0 = time.monotonic()
-    job = claim(conn)
-    code = process(conn, job) if job is not None else 0
+    job = api.claim()
+    code = process(api, job) if job is not None else 0
     if job is None:
         log.info("nothing queued")
-    # stay up for chat edits, unless another execution already does
-    with conn.cursor() as cur:
-        cur.execute("SELECT pg_try_advisory_lock(%s)", (LINGER_LOCK,))
-        if not cur.fetchone()[0]:
-            return code
+    # stay up for this user's chat edits (a fresh execution needs ~1.5 min to start)
     idle_since = time.monotonic()
     while True:
         if TASK_TIMEOUT - (time.monotonic() - t0) < EDIT_MAX_MINUTES * 60 + 300:
             return code
-        job = claim(conn, edits_only=True)
+        try:
+            job = api.claim(edits_only=True)
+        except Exception as exc:
+            log.info("ticket ended: %s", exc)
+            return code
         if job is not None:
-            process(conn, job)
+            process(api, job)
             idle_since = time.monotonic()
             continue
         if time.monotonic() - idle_since > LINGER_SECONDS:
@@ -901,75 +869,72 @@ def _main(conn) -> int:
         time.sleep(2)
 
 
-def process(conn, job) -> int:
-    rid, project_id, account_id, uid, style_path, parent_id, instruction, at_sec, kind, changes = job
-    log.info("render %s project %s account %s%s", rid, project_id, account_id, f" (edit of {parent_id})" if parent_id else "")
+def process(api, job: dict) -> int:
+    rid, uid, parent_id, kind = job["render_id"], job["user_id"], job.get("parent_id"), job.get("kind")
+    parent, instruction, at_sec, changes = job.get("parent") or {}, job.get("instruction"), job.get("at_sec"), job.get("changes")
+    log.info("render %s project %s%s", rid, job["project_id"], f" (edit of {parent_id})" if parent_id else "")
     try:
         if WORK.exists():
             shutil.rmtree(WORK)
         (WORK / "output").mkdir(parents=True)
-        set_step(conn, rid, "Loading your style")
-        skill_dir = safe_extract(_bucket().blob(style_path).download_as_bytes(), WORK / "skill")
-        set_step(conn, rid, "Preparing the voiceover")
-        info = build_inputs(conn, project_id, WORK / "input")
-        _clean_env(); (WORK / "tmp").mkdir(exist_ok=True)   # creates home/ + tmp/ before _give hands /work over
+        (WORK / "tmp").mkdir()
+        api.step("Loading your style")
+        skill_dir = safe_extract(api.download(job["style_url"], WORK / "tmp" / "skill.zip").read_bytes(), WORK / "skill")
+        (WORK / "tmp" / "skill.zip").unlink()
+        api.step("Preparing the voiceover")
+        info = build_inputs(api, job, WORK / "input")
+        _clean_env()   # creates home/ before _give hands /work over
         if parent_id and kind == "redo":
-            set_step(conn, rid, "Opening your video's files")
+            api.step("Opening your video's files")
             fresh = skill_snapshot(skill_dir)
-            restore_work(parent_id)
+            restore_work(api, parent)
             _give(WORK)
             run_setup(skill_dir)
-            prev_words = previous_words(conn, parent_id)
+            prev_words = previous_words(parent)
             text = redo_prompt(skill_dir, info, changes or {}, prev_words, code_files(fresh))
-            summary = run_agent(conn, rid, text, "Update the video to the new voiceover now.", tools=EDIT_TOOLS,
+            summary = run_agent(api, rid, text, "Update the video to the new voiceover now.", tools=EDIT_TOOLS,
                                 max_minutes=EDIT_MAX_MINUTES, max_turns=EDIT_MAX_TURNS, model=EDIT_MODEL)
         elif parent_id:
-            set_step(conn, rid, "Opening your video's files")
+            api.step("Opening your video's files")
             fresh = skill_snapshot(skill_dir)
-            restore_work(parent_id)
-            prev = fetch_previous(conn, parent_id)
+            restore_work(api, parent)
+            prev = fetch_previous(api, parent)
             (WORK / "splice.sh").write_text(SPLICE_SH)
             _give(WORK)
             run_setup(skill_dir)
             shot = find_shot(fresh, at_sec)
-            text = edit_prompt(skill_dir, info, instruction or "", at_sec, edit_history(conn, parent_id), words_near(WORK / "input", at_sec),
+            history = [tuple(h) for h in parent.get("history") or []]
+            text = edit_prompt(skill_dir, info, instruction or "", at_sec, history, words_near(WORK / "input", at_sec),
                                shot_block(shot, video_fps(prev)))
-            summary = run_agent(conn, rid, text, "Make the change now.", tools=EDIT_TOOLS,
+            summary = run_agent(api, rid, text, "Make the change now.", tools=EDIT_TOOLS,
                                 max_minutes=EDIT_MAX_MINUTES, max_turns=EDIT_MAX_TURNS, model=EDIT_MODEL)
         else:
             _give(WORK)
-            set_step(conn, rid, "Reading your skill")
-            live = Progress(rid, uid, info).start("planning")
+            api.step("Reading your skill")
+            live = Progress(rid, uid, info, upload=lambda path, data, ctype: api.live(path.rsplit("/", 1)[1], data)).start("planning")
             try:
-                summary = run_agent(conn, rid, system_prompt(skill_dir, info), "Make the video now. Start by reading the SKILL.md.")
+                summary = run_agent(api, rid, system_prompt(skill_dir, info), "Make the video now. Start by reading the SKILL.md.")
             finally:
                 live.stop("finishing")
-        set_step(conn, rid, "Uploading the video")
-        path = finish_upload(conn, rid, uid, project_id)
+        api.step("Uploading the video")
+        finish_upload(api)
+        cuts = False
         if parent_id and kind != "redo":     # a redo changes the timing, so old cuts don't fit
-            set_step(conn, rid, "Putting your cuts back")
-            carry_cuts(conn, rid, uid, parent_id, path)
-        with conn.cursor() as cur:
-            cur.execute("UPDATE renders SET status = 'done', step = 'Done', video_path = %s, reply = %s, finished_at = NOW() WHERE render_id = %s",
-                        (path, (summary or "")[:500] if parent_id else None, rid))
-            cur.execute("UPDATE projects SET status = 'exported', updated_at = NOW() WHERE project_id = %s", (project_id,))
-        log.info("render %s done: %s", rid, summary[:300])
+            api.step("Putting your cuts back")
+            cuts = carry_cuts(api, parent)
+        api.finish(True, reply=summary or "", cuts=cuts)
+        log.info("render %s done: %s", rid, (summary or "")[:300])
         return 0
     except CannotDo as exc:
         log.info("edit %s declined: %s", rid, exc)
-        if kind == "redo":
-            restore_inputs(conn, project_id, parent_id)
-        with conn.cursor() as cur:
-            cur.execute("UPDATE renders SET status = 'failed', error = %s, finished_at = NOW() WHERE render_id = %s",
-                        (str(exc)[:500], rid))
+        api.finish(False, error=str(exc))
         return 0
     except Exception as exc:
         log.error("render %s failed: %s\n%s", rid, exc, traceback.format_exc())
-        if kind == "redo":
-            restore_inputs(conn, project_id, parent_id)
-        with conn.cursor() as cur:
-            cur.execute("UPDATE renders SET status = 'failed', error = %s, finished_at = NOW() WHERE render_id = %s",
-                        (f"{type(exc).__name__}: {exc}"[:500], rid))
+        try:
+            api.finish(False, error=f"{type(exc).__name__}: {exc}")
+        except Exception as exc2:
+            log.error("could not report failure of %s: %s", rid, exc2)
         return 1
 
 

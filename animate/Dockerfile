@@ -13,5 +13,5 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt
 COPY worker.py .
 
-# REQUIRED env (set on the Cloud Run Job, not baked in): DATABASE_URL, ANTHROPIC_API_KEY
+# No secrets: swipeup-api starts each execution with a per-user SANDBOX_TOKEN (api/sandbox.py).
 CMD ["python", "-u", "worker.py"]

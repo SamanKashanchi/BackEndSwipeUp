@@ -1,5 +1,6 @@
-"""animate job end to end with a scripted fake Claude, fake bucket (local folder),
-real Postgres (LIBRARY_TEST_DSN, migrations 0038-0040) and real ffmpeg."""
+"""animate job end to end with a scripted fake Claude, the REAL swipeup-api sandbox
+routes (api/sandbox.py, in-process) with a fake bucket behind signed URLs, real
+Postgres (LIBRARY_TEST_DSN, migrations 0038-0047) and real ffmpeg."""
 import io
 import json
 import os
@@ -9,9 +10,13 @@ import types
 import zipfile
 from pathlib import Path
 
+import sys
+
 import pytest
 
 import worker
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "api"))
 
 DSN = os.getenv("LIBRARY_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN or not shutil.which("ffmpeg"), reason="needs LIBRARY_TEST_DSN and ffmpeg")
@@ -25,17 +30,45 @@ def test_words_from_alignment():
     assert [x[2] for x in w] == ["Hi", "there,", "you."] and w[0][0] == 2.0 and w[1][0] == 2.3
 
 
-class FakeBlob:
-    def __init__(self, root, name): self.p = Path(root) / name
-    def download_as_bytes(self): return self.p.read_bytes()
-    def download_to_filename(self, f): shutil.copy(self.p, f)
-    def upload_from_filename(self, f, content_type=None): self.p.parent.mkdir(parents=True, exist_ok=True); shutil.copy(f, self.p)
-    def upload_from_string(self, d, content_type=None): self.p.parent.mkdir(parents=True, exist_ok=True); self.p.write_bytes(d)
+def sandbox_api(root: Path, monkeypatch):
+    """swipeup-api's /sandbox routes + a fake bucket at /store/{path} (what signed URLs point to)."""
+    import psycopg_pool
+    from fastapi import FastAPI, Request, Response
+    from starlette.testclient import TestClient
+    import sandbox
+    pool = psycopg_pool.ConnectionPool(conninfo=DSN, min_size=1, max_size=2, kwargs={"autocommit": False})
+    monkeypatch.setattr(sandbox, "get_pool", lambda: pool)
+    monkeypatch.setattr(sandbox, "SIGN", lambda p, m="GET", ct=None, mb=None: f"http://testserver/store/{p}")
+    monkeypatch.setattr(sandbox, "PUT", lambda p, d, ct: ((root / p).parent.mkdir(parents=True, exist_ok=True), (root / p).write_bytes(d)))
+    monkeypatch.setattr(sandbox, "EXISTS", lambda p: (root / p).exists())
+    app = FastAPI()
+    app.include_router(sandbox.router)
+
+    @app.get("/store/{path:path}")
+    def get_file(path: str):
+        return Response((root / path).read_bytes())
+
+    @app.put("/store/{path:path}")
+    async def put_file(path: str, request: Request):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(await request.body())
+        return {}
+    tc = TestClient(app)
+    monkeypatch.setattr(worker, "API_URL", "http://testserver")
+    orig = worker.Api.__init__
+    monkeypatch.setattr(worker.Api, "__init__", lambda self, token, base="http://testserver", transport=None:
+                        (orig(self, token, base), setattr(self, "http", tc))[0])
+    return pool
 
 
-class FakeBucket:
-    def __init__(self, root): self.root = root
-    def blob(self, n): return FakeBlob(self.root, n)
+def new_ticket(conn, monkeypatch, uid="uid1"):
+    import secrets
+    import sandbox
+    tok = secrets.token_urlsafe(8)
+    conn.execute("INSERT INTO sandbox_sessions (token_hash, user_id, expires_at) VALUES (%s, %s, NOW() + INTERVAL '5 minutes')",
+                 (sandbox.token_hash(tok), uid))
+    monkeypatch.setenv("SANDBOX_TOKEN", tok)
+    return tok
 
 
 def _block(**kw):
@@ -77,12 +110,15 @@ class FakeClient:
 
 def test_render_end_to_end(tmp_path, monkeypatch):
     root = tmp_path / "bucket"; work = tmp_path / "work"
+    if os.geteuid() == 0:   # the agent's shell runs as uid 10001: let it reach /work under pytest's private tmp
+        for d in [tmp_path, *tmp_path.parents][:4]:
+            os.chmod(d, os.stat(d).st_mode | 0o711)
     monkeypatch.setattr(worker, "WORK", work)
     monkeypatch.setattr(worker, "LINGER_SECONDS", 0.5)
-    monkeypatch.setattr(worker, "_bucket", lambda: FakeBucket(root))
+    root.mkdir()
+    sandbox_api(root, monkeypatch)
     fake = FakeClient()
-    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: fake)
-    monkeypatch.setenv("DATABASE_URL", DSN)
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda **kw: fake)
     # the skill zip + two voice lines with ElevenLabs-style alignment
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -93,12 +129,14 @@ def test_render_end_to_end(tmp_path, monkeypatch):
     (root / "voice").mkdir()
     for i, t in enumerate(texts):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=300:d=1.5", "-ar", "44100", str(root / f"voice/{i}.mp3")], check=True)
-    conn = worker.db()
+    import psycopg
+    conn = psycopg.connect(DSN, autocommit=True)
     with conn.cursor() as cur:
+        cur.execute("DELETE FROM sandbox_sessions")
         cur.execute("DELETE FROM projects")
         cur.execute("INSERT INTO projects (account_id, user_id, video_id, status) VALUES ('acc1','uid1','v1','visuals') RETURNING project_id")
         pid = cur.fetchone()[0]
-        cur.execute("INSERT INTO scripts (project_id, beats) VALUES (%s, %s)", (pid, json.dumps([{"label": "a", "text": t} for t in texts])))
+        cur.execute("INSERT INTO scripts (project_id, beats, emotion, structure, length_sec) VALUES (%s, %s, 'x', 'x', 45)", (pid, json.dumps([{"label": "a", "text": t} for t in texts])))
         for i, t in enumerate(texts):
             al = {"characters": list(t), "character_start_times_seconds": [k * 0.05 for k in range(len(t))],
                   "character_end_times_seconds": [k * 0.05 + 0.05 for k in range(len(t))]}
@@ -107,6 +145,7 @@ def test_render_end_to_end(tmp_path, monkeypatch):
         cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path) VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip') RETURNING render_id", (pid,))
         rid = cur.fetchone()[0]
 
+    new_ticket(conn, monkeypatch)
     assert worker.main() == 0
 
     with conn.cursor() as cur:
@@ -114,7 +153,7 @@ def test_render_end_to_end(tmp_path, monkeypatch):
         st, step, path, err, tin, cost = cur.fetchone()
         cur.execute("SELECT status FROM projects WHERE project_id = %s", (pid,))
         assert cur.fetchone()[0] == "exported"
-    assert (st, step, err) == ("done", "Done", None) and tin == 4000 and float(cost) > 0
+    assert (st, step, err) == ("done", "Done", None)          # tokens/cost are counted by the Claude proxy (test_sandbox.py)
     assert (root / path).stat().st_size > 10000 and path == f"remixes/uid1/animate/{rid}.mp4"
     work_zip = zipfile.ZipFile(root / f"renders/{rid}/work.zip").namelist()
     assert "r001.py" in work_zip and "input/words.json" in work_zip
@@ -125,6 +164,7 @@ def test_render_end_to_end(tmp_path, monkeypatch):
     assert fake.seen[3][0]["content"][0]["type"] == "image"                 # view_image sends the picture back
 
     # nothing queued → clean exit
+    new_ticket(conn, monkeypatch)
     assert worker.main() == 0
 
 
@@ -142,7 +182,8 @@ def test_render_end_to_end(tmp_path, monkeypatch):
                               "-c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output/final.mp4"})],
         [("done", {"summary": "Made the background blue."})],
     ])
-    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: edit)
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda **kw: edit)
+    new_ticket(conn, monkeypatch)
     assert worker.main() == 0
     assert "print('shots')" in edit.seen[1][0]["content"]                         # parent's code is back in /work
     assert "in skill" in edit.seen[1][1]["content"]                               # ... also what it wrote inside the skill folder
@@ -168,9 +209,10 @@ def test_render_end_to_end(tmp_path, monkeypatch):
                     " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', %s, 'and another') RETURNING render_id", (pid, eid))
         nid2 = cur.fetchone()[0]
     runs = []
-    def make():
+    def make(**kw):
         runs.append(FakeClient([[("cannot", {"reason": "That needs a new voiceover."})]])); return runs[-1]
     monkeypatch.setattr(worker.anthropic, "Anthropic", make)
+    new_ticket(conn, monkeypatch)
     assert worker.main() == 0
     no = runs[0]
     assert len(runs) == 2                                                           # the warm execution took the 2nd edit too
@@ -201,7 +243,8 @@ def test_render_end_to_end(tmp_path, monkeypatch):
                               "-c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output/final.mp4"})],
         [("done", {"summary": "Re-timed the video and redrew line 2."})],
     ])
-    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: redo)
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda **kw: redo)
+    new_ticket(conn, monkeypatch)
     assert worker.main() == 0
     assert 'Line 2 was: "It watched them."' in redo.system[0] and "It saw everything." in redo.system[0]
     out = redo.seen[1][0]["content"]
@@ -211,7 +254,8 @@ def test_render_end_to_end(tmp_path, monkeypatch):
         assert cur.fetchone() == ("done", "Re-timed the video and redrew line 2.", None, None)
         cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, parent_id, instruction, kind, changes)"
                     " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', %s, 'Changed line 2', 'redo', '{}') RETURNING render_id", (pid, eid))
-    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda: FakeClient([[("cannot", {"reason": "No code."})]]))
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda **kw: FakeClient([[("cannot", {"reason": "No code."})]]))
+    new_ticket(conn, monkeypatch)
     assert worker.main() == 0
     with conn.cursor() as cur:
         cur.execute("SELECT text FROM voiceover_lines WHERE project_id = %s AND beat_index = 1", (pid,))

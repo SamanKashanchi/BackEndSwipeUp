@@ -72,13 +72,14 @@ def env(monkeypatch):
     monkeypatch.setattr(animate, "GET", lambda p: store[p])
     monkeypatch.setattr(animate, "PUT", lambda p, d: store.__setitem__(p, d))
     monkeypatch.setattr(animate, "DELETE", lambda p: store.pop(p, None))
-    monkeypatch.setattr(animate, "START_JOB", lambda: started.append(1))
+    monkeypatch.setattr(animate, "START_JOB", lambda t: started.append(1))
     monkeypatch.setattr(animate, "EMAIL", lambda uid: "maker@example.com")
     app = FastAPI()
     app.include_router(animate.router)
     app.dependency_overrides[verify_id_token] = lambda: "uid1"
     with pool.connection() as conn:
         conn.execute("DELETE FROM projects")
+        conn.execute("DELETE FROM sandbox_sessions")
         conn.execute("DELETE FROM animation_styles")
         conn.execute("DELETE FROM animate_access")
         conn.execute("INSERT INTO animate_access (who) VALUES ('MAKER@example.com')")

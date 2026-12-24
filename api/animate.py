@@ -27,6 +27,7 @@ VOICE_BUCKET (shared with voice.py).
 """
 from __future__ import annotations
 
+import datetime
 import io
 import json
 import logging
@@ -104,16 +105,43 @@ def _access_token() -> str:
     return _creds.token
 
 
-def _start_job() -> None:
+def _start_job(token: str) -> None:
+    """One execution of the animate job for one user. The job has no secrets of
+    its own; the ticket in SANDBOX_TOKEN is all it gets (api/sandbox.py)."""
     project = os.environ.get("ANIMATE_JOB_PROJECT", "reel-swipe-app")
     region = os.environ.get("ANIMATE_JOB_REGION", "us-central1")
     job = os.environ.get("ANIMATE_JOB_NAME", "animate")
     url = f"https://run.googleapis.com/v2/projects/{project}/locations/{region}/jobs/{job}:run"
-    r = httpx.post(url, headers={"Authorization": f"Bearer {_access_token()}"}, json={}, timeout=8)
+    body = {"overrides": {"containerOverrides": [{"env": [{"name": "SANDBOX_TOKEN", "value": token}]}]}}
+    r = httpx.post(url, headers={"Authorization": f"Bearer {_access_token()}"}, json=body, timeout=8)
     r.raise_for_status()
 
 
 START_JOB: Callable = _start_job
+
+
+def start_runner(uid: str) -> bool:
+    """Make sure an animate execution is up for this user: it claims their queued
+    renders and then waits ~10 min for chat edits. No-op when one is already up.
+    Never raises (a queued render is picked up by the next start)."""
+    import secrets
+    from sandbox import token_hash
+    try:
+        with get_pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM sandbox_sessions WHERE user_id = %s AND expires_at > NOW() LIMIT 1", (uid,))
+                if cur.fetchone():
+                    return False
+                token = secrets.token_urlsafe(32)
+                # 5 min to boot and claim; the session is extended from then on
+                cur.execute("INSERT INTO sandbox_sessions (token_hash, user_id, expires_at) VALUES (%s, %s, NOW() + INTERVAL '5 minutes')",
+                            (token_hash(token), uid))
+            conn.commit()
+        START_JOB(token)
+        return True
+    except Exception as exc:
+        log.error("animate job start failed for %s: %s: %s", uid, type(exc).__name__, exc)
+        return False
 
 
 # ── zip check ────────────────────────────────────────────────────────────────
@@ -327,7 +355,18 @@ def get_animate(account_id: str, project_id: str, uid: str = Depends(verify_id_t
         out = _render_out(r)
         if out and r[1] == "running":
             out["live"] = _live(cur, r[0])
-        return {"style": st[0] if st else None, "render": out}
+        stuck = r is not None and r[1] == "queued" and r[5] < _now(cur) - _STUCK
+    if stuck:   # the start failed or the execution died before claiming: start again
+        start_runner(uid)
+    return {"style": st[0] if st else None, "render": out}
+
+
+_STUCK = datetime.timedelta(minutes=3)
+
+
+def _now(cur):
+    cur.execute("SELECT NOW()")
+    return cur.fetchone()[0]
 
 
 def _live(cur, render_id) -> dict | None:
@@ -373,10 +412,7 @@ def start_animate(account_id: str, project_id: str, uid: str = Depends(verify_id
             cur.execute("UPDATE projects SET status = 'visuals', updated_at = NOW() WHERE project_id = %s AND status IN ('script', 'voice')",
                         (project_id,))
         conn.commit()
-    try:
-        START_JOB()
-    except Exception as exc:  # the row stays queued; the next job run picks it up
-        log.error("animate job trigger failed for %s: %s: %s", project_id, type(exc).__name__, exc)
+    start_runner(uid)
     return {"render": _render_out(row)}
 
 
