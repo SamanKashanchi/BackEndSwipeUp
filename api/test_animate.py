@@ -226,7 +226,12 @@ def test_reuse_own_style_on_another_channel(env):
         paths = conn.execute("SELECT DISTINCT storage_path FROM animation_styles").fetchall()
     assert len(paths) == 1                                     # same private zip, no copy
     styles = c.get("/styles").json()["styles"]
-    assert len(styles) == 1 and sorted(styles[0]["used_by"]) == ["acc1", "acc2"]
+    assert len(styles) == 1 and sorted(styles[0]["used_by"]) == ["acc1", "acc2"] and styles[0]["preview_url"] is None
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, status, video_path)"
+                     " VALUES (%s, 'acc1', 'uid1', %s, 'done', 'remixes/uid1/animate/p.mp4')", (pid, paths[0][0]))
+        conn.commit()
+    assert c.get("/styles").json()["styles"][0]["preview_url"].endswith("remixes%2Fuid1%2Fanimate%2Fp.mp4?alt=media")
     # someone else's style is never listed or usable
     with pool.connection() as conn:
         conn.execute("UPDATE animation_styles SET user_id = 'uid2'")
