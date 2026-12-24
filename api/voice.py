@@ -85,6 +85,37 @@ def _key() -> str:
     return key
 
 
+# ElevenLabs puts the real reason in detail.status; 401 covers more than a bad
+# key (used-up credits, a missing key permission, a flagged account).
+_ELEVEN_REASONS = {
+    "quota_exceeded": (402, "out of voice credits (ElevenLabs quota used up)"),
+    "invalid_api_key": (503, "voice service key rejected (invalid key)"),
+    "missing_permissions": (503, "voice key lacks a needed permission"),
+    "detected_unusual_activity": (503, "ElevenLabs flagged the account (unusual activity)"),
+    "voice_not_found": (400, "this voice is not available on ElevenLabs"),
+    "payment_required": (402, "ElevenLabs plan needs payment"),
+}
+
+
+def _eleven_error(r) -> "VoiceError":
+    status = ""
+    try:
+        d = r.json().get("detail")
+        if isinstance(d, dict):
+            status = str(d.get("status") or d.get("code") or "")
+    except ValueError:
+        pass
+    log.error("elevenlabs %s %s: %s", r.status_code, status, r.text[:300])
+    if status in _ELEVEN_REASONS:
+        code, msg = _ELEVEN_REASONS[status]
+        return VoiceError(code, msg)
+    if r.status_code == 429:
+        return VoiceError(429, "voice service is busy, try again in a minute")
+    if r.status_code in (401, 403):
+        return VoiceError(503, f"voice service refused the request ({status or r.status_code})")
+    return VoiceError(502, f"voice generation failed ({status or r.status_code})")
+
+
 def _elevenlabs_tts(provider_voice_id: str, text: str, speed: float,
                     previous_text: str = "", next_text: str = "") -> dict:
     """One line → {audio: bytes, duration: float, alignment: dict}."""
@@ -110,14 +141,8 @@ def _elevenlabs_tts(provider_voice_id: str, text: str, speed: float,
     except httpx.HTTPError as exc:
         log.warning("elevenlabs connection error: %s", exc)
         raise VoiceError(502, "voice service unreachable, try again")
-    if r.status_code == 429:
-        raise VoiceError(429, "voice service is busy, try again in a minute")
-    if r.status_code in (401, 403):
-        log.error("elevenlabs auth error %s: %s", r.status_code, r.text[:300])
-        raise VoiceError(503, "voice service key rejected")
     if r.status_code >= 400:
-        log.warning("elevenlabs %s: %s", r.status_code, r.text[:300])
-        raise VoiceError(502, "voice generation failed")
+        raise _eleven_error(r)
     data = r.json()
     align = data.get("alignment") or {}
     ends = align.get("character_end_times_seconds") or []
