@@ -15,6 +15,8 @@ then shows under Library → Exported.
 GET    /account/{id}/style                             the channel's style or null
 PUT    /account/{id}/style       {path}                take in an uploaded zip
 DELETE /account/{id}/style
+GET    /styles                                         every style this user uploaded (any of their channels)
+PUT    /account/{id}/style/use   {from_account}        give this channel a style the user already has
 POST   /account/{id}/projects/{pid}/animate            queue a render
 GET    /account/{id}/projects/{pid}/animate            latest render (status, step, video_url)
 GET    /animate/me                                     {allowed, admin} for the signed-in user
@@ -276,6 +278,63 @@ def put_style(account_id: str, body: StyleBody, uid: str = Depends(verify_id_tok
         conn.commit()
     # old zips stay: past renders point at them (renders.style_path)
     log.info("style %s uploaded for %s (%d files, old=%s)", info["name"], account_id, info["file_count"], bool(old))
+    return {"style": _style_out(row)}
+
+
+# ── reuse a style on another channel ─────────────────────────────────────────
+# A style belongs to the person who uploaded it. Any of their channels can use
+# it: the row is copied and points at the same private zip (zips are never
+# deleted, see put_style). Only styles with user_id = the caller are listed or
+# copied, so nobody sees or runs someone else's skill.
+
+class UseStyleBody(BaseModel):
+    from_account: str
+
+
+@router.get("/styles")
+def list_styles(uid: str = Depends(verify_id_token)) -> dict:
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT account_id, name, description, file_count, size_bytes, created_at, storage_path"
+            " FROM animation_styles WHERE user_id = %s ORDER BY created_at DESC", (uid,))
+        rows = cur.fetchall()
+    out, seen = [], {}
+    for acc, name, desc, files, size, at, path in rows:
+        # the same zip (reused, or uploaded again on another channel) shows once
+        hit = seen.get(path) or seen.get((name, files, size))
+        if hit is None:
+            hit = {"from_account": acc, "name": name, "description": desc, "file_count": files,
+                   "size_bytes": size, "uploaded_at": at.isoformat(), "used_by": []}
+            out.append(hit)
+        hit["used_by"].append(acc)
+        seen[path] = seen[(name, files, size)] = hit
+    return {"styles": out}
+
+
+@router.put("/account/{account_id}/style/use")
+def use_style(account_id: str, body: UseStyleBody, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            if not has_access(cur, uid):
+                raise HTTPException(status_code=403, detail=NO_ACCESS)
+            cur.execute("SELECT name, description, storage_path, file_count, size_bytes FROM animation_styles"
+                        " WHERE account_id = %s AND user_id = %s", (body.from_account, uid))
+            src = cur.fetchone()
+            if src is None:
+                raise HTTPException(status_code=404, detail="style not found")
+            cur.execute(
+                "INSERT INTO animation_styles (account_id, user_id, name, description, storage_path, file_count, size_bytes)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (account_id) DO UPDATE SET user_id = EXCLUDED.user_id, name = EXCLUDED.name,"
+                "  description = EXCLUDED.description, storage_path = EXCLUDED.storage_path,"
+                "  file_count = EXCLUDED.file_count, size_bytes = EXCLUDED.size_bytes, created_at = NOW()"
+                " RETURNING name, description, file_count, size_bytes, created_at",
+                (account_id, uid, *src),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    log.info("style %s reused on %s (from %s)", src[0], account_id, body.from_account)
     return {"style": _style_out(row)}
 
 

@@ -209,3 +209,26 @@ def test_admin_check_before_0046(env, monkeypatch):
         with pool.connection() as conn:
             conn.execute("ALTER TABLE animate_access ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE")
             conn.commit()
+
+
+def test_reuse_own_style_on_another_channel(env):
+    c, pid, store, started, pool = env
+    assert c.get("/styles").json() == {"styles": []}
+    store["users/uid1/styles/acc1.zip"] = _zip({"SKILL.md": SKILL})
+    c.put("/account/acc1/style", json={"path": "users/uid1/styles/acc1.zip"})
+    styles = c.get("/styles").json()["styles"]
+    assert [s["name"] for s in styles] == ["unstuckstick-animation"] and styles[0]["used_by"] == ["acc1"]
+    assert c.put("/account/acc2/style/use", json={"from_account": "nope"}).status_code == 404
+    out = c.put("/account/acc2/style/use", json={"from_account": "acc1"}).json()["style"]
+    assert out["name"] == "unstuckstick-animation"
+    with pool.connection() as conn:
+        paths = conn.execute("SELECT DISTINCT storage_path FROM animation_styles").fetchall()
+    assert len(paths) == 1                                     # same private zip, no copy
+    styles = c.get("/styles").json()["styles"]
+    assert len(styles) == 1 and sorted(styles[0]["used_by"]) == ["acc1", "acc2"]
+    # someone else's style is never listed or usable
+    with pool.connection() as conn:
+        conn.execute("UPDATE animation_styles SET user_id = 'uid2'")
+        conn.commit()
+    assert c.get("/styles").json() == {"styles": []}
+    assert c.put("/account/acc2/style/use", json={"from_account": "acc1"}).status_code == 404
