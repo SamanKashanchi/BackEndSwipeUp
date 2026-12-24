@@ -44,6 +44,7 @@ from notifications import router as notifications_router
 from keywords import router as keywords_router
 from preset_niches import router as preset_niches_router
 from suggestions import router as suggestions_router
+from keyword_suggestions import router as keyword_suggestions_router
 from script import router as script_router
 from library import router as library_router
 from voice import router as voice_router
@@ -147,6 +148,7 @@ app.include_router(notifications_router)
 app.include_router(keywords_router)
 app.include_router(preset_niches_router)
 app.include_router(suggestions_router)
+app.include_router(keyword_suggestions_router)
 # Animation Script step (Claude): /script/*
 app.include_router(script_router)
 app.include_router(library_router)
