@@ -44,3 +44,10 @@ def test_request_fill_disabled(monkeypatch):
     monkeypatch.setenv("SUGGEST_TRIGGER_ENABLED", "0")
     monkeypatch.setattr(suggestions, "_last_trigger", 0.0)
     assert suggestions.request_fill("t") is False
+
+
+def test_mix_platforms_round_robin():
+    from api.suggestions import mix_platforms
+    rows = [{"platform": "instagram", "handle": f"i{n}"} for n in range(3)] + \
+           [{"platform": "tiktok", "handle": "t0"}, {"platform": "youtube", "handle": "y0"}]
+    assert [r["handle"] for r in mix_platforms(rows)] == ["i0", "t0", "y0", "i1", "i2"]
