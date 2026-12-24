@@ -35,7 +35,6 @@ import logging
 import os
 import subprocess
 import tempfile
-import time
 from typing import Callable
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -270,10 +269,7 @@ def chat_edit(account_id: str, project_id: str, body: ChatBody, uid: str = Depen
             )
             edits = _edits(cur, project_id)
         conn.commit()
-    try:
-        animate.START_JOB()
-    except Exception as exc:  # the row stays queued; the next job run picks it up
-        log.error("animate job trigger failed for edit of %s: %s: %s", project_id, type(exc).__name__, exc)
+    animate.start_runner(uid)
     return _out(r, edits)
 
 
@@ -389,35 +385,20 @@ def redo_script_voice(account_id: str, project_id: str, body: RedoBody, uid: str
             edits = _edits(cur, project_id)
             script = _script(cur, project_id)
         conn.commit()
-    try:
-        animate.START_JOB()
-    except Exception as exc:
-        log.error("animate job trigger failed for redo of %s: %s: %s", project_id, type(exc).__name__, exc)
+    animate.start_runner(uid)
     return _out(r, edits, script)
-
-
-_last_warm: dict = {"t": 0.0}
 
 
 @router.post("/account/{account_id}/projects/{project_id}/studio/warm")
 def warm_studio(account_id: str, project_id: str, uid: str = Depends(verify_id_token)) -> dict:
-    """Studio opened: start an animate execution now, so it is up (it waits ~10 min)
-    by the time the creator asks for a change. At most one start per 5 min."""
+    """Studio opened: start this user's animate execution now, so it is up (it
+    waits ~10 min) by the time the creator asks for a change. No-op if one is up."""
     assert_account_owner(account_id, uid)
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             if not animate.has_access(cur, uid):
                 return {"started": False}
-    now = time.time()
-    if now - _last_warm["t"] < 300:
-        return {"started": False}
-    _last_warm["t"] = now
-    try:
-        animate.START_JOB()
-    except Exception as exc:
-        log.error("warm start failed: %s: %s", type(exc).__name__, exc)
-        return {"started": False}
-    return {"started": True}
+    return {"started": animate.start_runner(uid)}
 
 
 @router.post("/account/{account_id}/projects/{project_id}/studio/edits/undo")

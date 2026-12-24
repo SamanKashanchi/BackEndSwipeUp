@@ -46,6 +46,7 @@ def env(monkeypatch, tmp_path):
         f = bucket / p.replace("/", "__")
         return str(f)
     monkeypatch.setattr(studio, "get_pool", lambda: pool)
+    monkeypatch.setattr(studio.animate, "get_pool", lambda: pool)
     monkeypatch.setattr(studio.animate, "EMAIL", lambda uid: "")
     monkeypatch.setattr(studio, "assert_account_owner", lambda a, u: None)
     monkeypatch.setattr(studio, "DOWNLOAD", lambda p, d: shutil.copy(fpath(p), d))
@@ -57,6 +58,7 @@ def env(monkeypatch, tmp_path):
     app.dependency_overrides[verify_id_token] = lambda: "uid1"
     with pool.connection() as conn:
         conn.execute("DELETE FROM projects")
+        conn.execute("DELETE FROM sandbox_sessions")
         conn.execute("DELETE FROM animate_access")
         conn.execute("INSERT INTO animate_access (who) VALUES ('uid1')")
         pid = conn.execute("INSERT INTO projects (account_id, user_id, video_id, status) VALUES ('acc1', 'uid1', 'v1', 'exported')"
@@ -102,7 +104,7 @@ def test_to_source_time():
 def test_chat_edit_cap_and_undo(env, monkeypatch):
     c, pid, pool, fpath = env
     started = []
-    monkeypatch.setattr(animate, "START_JOB", lambda: started.append(1))
+    monkeypatch.setattr(animate, "START_JOB", lambda t: started.append(1))
     monkeypatch.setattr(studio, "MAX_CHAT_EDITS", 2)
     base = f"/account/acc1/projects/{pid}/studio"
     assert c.post(f"{base}/edits", json={"text": "darker"}).status_code == 409        # no video yet
@@ -147,8 +149,7 @@ def test_chat_edit_cap_and_undo(env, monkeypatch):
 def test_warm_starts_once(env, monkeypatch):
     c, pid, pool, fpath = env
     started = []
-    monkeypatch.setattr(animate, "START_JOB", lambda: started.append(1))
-    monkeypatch.setitem(studio._last_warm, "t", 0.0)
+    monkeypatch.setattr(animate, "START_JOB", lambda t: started.append(1))
     assert c.post(f"/account/acc1/projects/{pid}/studio/warm").json() == {"started": True}
     assert c.post(f"/account/acc1/projects/{pid}/studio/warm").json() == {"started": False}
     assert started == [1]
@@ -158,7 +159,7 @@ def test_redo_script_and_voice_with_undo(env, monkeypatch):
     import voice
     c, pid, pool, fpath = env
     started, store = [], {}
-    monkeypatch.setattr(animate, "START_JOB", lambda: started.append(1))
+    monkeypatch.setattr(animate, "START_JOB", lambda t: started.append(1))
     monkeypatch.setattr(voice, "get_pool", lambda: pool)
     monkeypatch.setattr(voice, "TTS", lambda vid, text, speed, **kw: {"audio": b"MP3", "duration": len(text) / 15,
                                                                       "alignment": {"characters": list(text)}})
@@ -211,8 +212,7 @@ def test_redo_script_and_voice_with_undo(env, monkeypatch):
 def test_edits_need_animate_access(env, monkeypatch):
     c, pid, pool, fpath = env
     started = []
-    monkeypatch.setattr(studio.animate, "START_JOB", lambda: started.append(1))
-    monkeypatch.setattr(studio, "_last_warm", {"t": 0})
+    monkeypatch.setattr(studio.animate, "START_JOB", lambda t: started.append(1))
     with pool.connection() as conn:
         conn.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, status, video_path)"
                      " VALUES (%s, 'acc1', 'uid1', 's', 'done', 'remixes/uid1/animate/r.mp4')", (pid,))
