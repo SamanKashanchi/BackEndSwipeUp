@@ -166,3 +166,46 @@ def test_animate_returns_live_progress(env, monkeypatch):
     monkeypatch.setattr(animate, "GET", lambda p: (seen.append(p), b'{"phase": "drawing", "shots": []}')[1])
     r = c.get(f"/account/acc1/projects/{pid}/animate").json()["render"]
     assert r["live"]["phase"] == "drawing" and seen[0].startswith("remixes/uid1/animate/live/")
+
+
+def test_admin_approves_requests(env, monkeypatch):
+    c, pool = env[0], env[4]
+    monkeypatch.setattr(animate, "ACCESS_REQUESTS", lambda: [
+        {"uid": "uid9", "email": "new@example.com", "account_id": "a9", "asked_at": "2026-12-24T10:00:00+00:00"},
+        {"uid": "uid9", "email": "new@example.com", "account_id": "a9", "asked_at": "2026-12-23T10:00:00+00:00"},
+        {"uid": "uid8", "email": "", "account_id": "a8", "asked_at": None},
+    ])
+    # maker@example.com is listed but not an admin
+    assert c.get("/animate/me").json() == {"allowed": True, "admin": False}
+    assert c.get("/admin/animate-access").status_code == 403
+    assert c.post("/admin/animate-access", json={"who": "new@example.com"}).status_code == 403
+    with pool.connection() as conn:
+        conn.execute("UPDATE animate_access SET is_admin = TRUE")
+        conn.commit()
+    assert c.get("/animate/me").json() == {"allowed": True, "admin": True}
+    out = c.get("/admin/animate-access").json()
+    assert [(r["email"] or r["uid"], r["approved"]) for r in out["requests"]] == [("new@example.com", False), ("uid8", False)]
+    assert c.post("/admin/animate-access", json={"who": " New@Example.com ", "note": "asked 12-24"}).json()["approved"]
+    assert c.post("/admin/animate-access", json={"who": "uid8"}).status_code == 200
+    out = c.get("/admin/animate-access").json()
+    assert all(r["approved"] for r in out["requests"]) and {"new@example.com", "uid8"} <= {a["who"] for a in out["allowed"]}
+    assert c.post("/admin/animate-access", json={"who": "two words"}).status_code == 400
+    assert c.delete("/admin/animate-access/new@example.com").json()["approved"] is False
+    c.delete("/admin/animate-access/MAKER@example.com")   # admins can't remove admins
+    with pool.connection() as conn:
+        left = {r[0] for r in conn.execute("SELECT who FROM animate_access").fetchall()}
+    assert left == {"MAKER@example.com", "uid8"}
+
+
+def test_admin_check_before_0046(env, monkeypatch):
+    c, pool = env[0], env[4]
+    with pool.connection() as conn:
+        conn.execute("ALTER TABLE animate_access DROP COLUMN is_admin")
+        conn.commit()
+    try:
+        assert c.get("/animate/me").json() == {"allowed": True, "admin": False}
+        assert c.get("/admin/animate-access").status_code == 403
+    finally:
+        with pool.connection() as conn:
+            conn.execute("ALTER TABLE animate_access ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE")
+            conn.commit()
