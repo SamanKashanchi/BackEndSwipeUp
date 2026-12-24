@@ -15,7 +15,7 @@ then shows under Library → Exported.
 GET    /account/{id}/style                             the channel's style or null
 PUT    /account/{id}/style       {path}                take in an uploaded zip
 DELETE /account/{id}/style
-GET    /styles                                         every style this user uploaded (any of their channels)
+GET    /styles                                         every style this user uploaded (any of their channels) + preview_url
 PUT    /account/{id}/style/use   {from_account}        give this channel a style the user already has
 POST   /account/{id}/projects/{pid}/animate            queue a render
 GET    /account/{id}/projects/{pid}/animate            latest render (status, step, video_url)
@@ -326,15 +326,22 @@ def list_styles(uid: str = Depends(verify_id_token)) -> dict:
             "SELECT account_id, name, description, file_count, size_bytes, created_at, storage_path"
             " FROM animation_styles WHERE user_id = %s ORDER BY created_at DESC", (uid,))
         rows = cur.fetchall()
+        # newest finished video per zip: the style's preview picture
+        cur.execute("SELECT DISTINCT ON (style_path) style_path, video_path FROM renders"
+                    " WHERE user_id = %s AND status = 'done' AND video_path IS NOT NULL AND parent_id IS NULL"
+                    " ORDER BY style_path, created_at DESC", (uid,))
+        previews = dict(cur.fetchall())
     out, seen = [], {}
     for acc, name, desc, files, size, at, path in rows:
         # the same zip (reused, or uploaded again on another channel) shows once
         hit = seen.get(path) or seen.get((name, files, size))
         if hit is None:
             hit = {"from_account": acc, "name": name, "description": desc, "file_count": files,
-                   "size_bytes": size, "uploaded_at": at.isoformat(), "used_by": []}
+                   "size_bytes": size, "uploaded_at": at.isoformat(), "used_by": [], "preview_url": None}
             out.append(hit)
         hit["used_by"].append(acc)
+        if not hit["preview_url"] and previews.get(path):
+            hit["preview_url"] = _video_url(previews[path])
         seen[path] = seen[(name, files, size)] = hit
     return {"styles": out}
 
