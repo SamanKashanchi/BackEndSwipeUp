@@ -46,6 +46,7 @@ def env(monkeypatch):
         conn.execute("DELETE FROM projects")
         conn.execute("DELETE FROM account_voices")
         conn.execute("DELETE FROM voice_generations")
+        conn.execute("DELETE FROM voice_presets WHERE voice_id LIKE 'lib\\_%'")
         conn.execute("UPDATE voice_presets SET provider_voice_id = NULL")
         conn.execute("UPDATE voice_presets SET provider_voice_id = 'el_' || voice_id"
                      " WHERE voice_id IN ('calm_narrator', 'energetic_host')")
@@ -134,3 +135,42 @@ def test_preview_made_once_then_served_from_storage(env):
     assert len(calls) == 1 and calls[0]["text"] == voice.PREVIEW_LINE
     assert "voice-previews/elevenlabs-el_calm_narrator.mp3" in store
     assert c.get("/voice/preview/soft_whisper.mp3").status_code == 400  # no provider voice
+
+
+LIB = {"voices": [
+    {"voice_id": "AbCdEfGhIj0123456789", "public_owner_id": "owner0123456789abc", "name": "Gravel Gary",
+     "gender": "male", "age": "old", "accent": "american", "descriptive": "deep", "use_case": "narrative_story",
+     "preview_url": "https://cdn.example/p.mp3", "cloned_by_count": 12, "rate": 1, "fiat_rate": None},
+    {"voice_id": "PricyVoice0123456789", "public_owner_id": "owner0123456789abc", "name": "Pricy",
+     "gender": "female", "rate": 2},
+], "has_more": True}
+
+
+def test_library_search_pick_and_use(env, monkeypatch):
+    c, pid, store, calls = env
+    seen, added = [], []
+    monkeypatch.setattr(voice, "LIBRARY_SEARCH", lambda params: seen.append(params) or LIB)
+    monkeypatch.setattr(voice, "LIBRARY_ADD", lambda o, v, n: added.append((o, v, n)) or v)
+    out = c.get("/voice/library", params={"search": "deep", "gender": "male"}).json()
+    assert seen[0]["search"] == "deep" and seen[0]["gender"] == "male" and seen[0]["include_custom_rates"] == "false"
+    assert [v["name"] for v in out["voices"]] == ["Gravel Gary"] and out["has_more"]  # custom-rate voice hidden
+    g = out["voices"][0]
+    assert g["description"] == "deep · american · male" and g["preview_url"] == "https://cdn.example/p.mp3"
+
+    pick = {k: g[k] for k in ("provider_voice_id", "public_owner_id", "name", "description", "gender")}
+    v = c.post("/voice/library/pick", json=pick).json()["voice"]
+    assert v["voice_id"] == "lib_AbCdEfGhIj0123456789" and v["name"] == "Gravel Gary"
+    c.post("/voice/library/pick", json=pick)
+    assert len(added) == 1  # second pick reuses the row
+
+    # Not in the shared list; listed for a channel once it uses it.
+    assert "lib_AbCdEfGhIj0123456789" not in [x["voice_id"] for x in c.get("/voice/options").json()["voices"]]
+    c.put("/account/acc1/voice", json={"voice_id": v["voice_id"], "speed": 1.0})
+    mine = c.get("/voice/options", params={"account_id": "acc1"}).json()["voices"]
+    assert mine[-1]["voice_id"] == v["voice_id"]
+    assert v["voice_id"] not in [x["voice_id"] for x in c.get("/voice/options", params={"account_id": "acc2"}).json()["voices"]]
+
+    c.post(f"/account/acc1/projects/{pid}/voiceover", json={"voice_id": v["voice_id"], "speed": 1.0, "beats": [0]})
+    assert calls[-1]["pvid"] == "AbCdEfGhIj0123456789"
+    bad = dict(pick, provider_voice_id="../etc")
+    assert c.post("/voice/library/pick", json=bad).status_code == 422
