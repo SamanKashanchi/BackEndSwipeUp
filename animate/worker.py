@@ -15,7 +15,10 @@ Steps:
     rule as Remixer exports), keep the work files (renders/{render_id}/work.zip,
     private), mark the render done and the project exported.
 
-The agent's shell runs WITHOUT this job's env (no DATABASE_URL, no API key).
+The agent's shell runs WITHOUT this job's env and as an unprivileged user (uid 10001),
+so it can't read DATABASE_URL / the API key from /proc either. NOT a full sandbox:
+it still has network (incl. the metadata server). Who may run skills is limited by
+animate_access (migration 0041) until the job gets its own locked-down sandbox.
 
 Chat edits (migration 0043, api/studio.py): a render with parent_id is an edit.
 It restores the parent's work files, rebuilds the inputs, and Claude changes
@@ -302,6 +305,28 @@ def _abs(p: str) -> Path:
     return q if q.is_absolute() else WORK / q
 
 
+SKILL_UID = int(os.getenv("ANIMATE_SKILL_UID", "10001"))   # unprivileged user for the agent's shell
+
+
+def _as_skill_user() -> dict:
+    """subprocess kwargs that drop to the skill user when we are root (in the job).
+    Then the shell can't read this process's env via /proc (DATABASE_URL, API key)."""
+    if os.geteuid() != 0:
+        return {}
+    return {"user": SKILL_UID, "group": SKILL_UID, "extra_groups": []}
+
+
+def _give(path: Path) -> None:
+    """Hand files we created to the skill user so its shell can change them."""
+    if os.geteuid() != 0:
+        return
+    for p in [path, *path.rglob("*")] if path.is_dir() else [path]:
+        try:
+            os.chown(p, SKILL_UID, SKILL_UID)
+        except OSError:
+            pass
+
+
 def _clean_env() -> dict:
     home = WORK / "home"
     home.mkdir(parents=True, exist_ok=True)
@@ -314,13 +339,14 @@ def run_tool(name: str, args: dict, ctx: dict):
         to = max(5, min(int(args.get("timeout") or 600), 1800))
         (WORK / "tmp").mkdir(exist_ok=True)
         try:
-            r = subprocess.run(["bash", "-c", args["command"]], cwd=WORK, env=_clean_env(), capture_output=True, text=True, timeout=to)
+            r = subprocess.run(["bash", "-c", args["command"]], cwd=WORK, env=_clean_env(), capture_output=True, text=True, timeout=to,
+                               **_as_skill_user())
             out = (r.stdout or "") + (("\n[stderr]\n" + r.stderr) if r.stderr else "")
             return _clip(out.strip() or "(no output)") + f"\n[exit {r.returncode}]"
         except subprocess.TimeoutExpired as e:
             return _clip(str(e.stdout or "")) + f"\n[timed out after {to}s]"
     if name == "write_file":
-        p = _abs(args["path"]); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(args["content"])
+        p = _abs(args["path"]); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(args["content"]); _give(p.parent)
         return f"wrote {p} ({len(args['content'])} chars)"
     if name == "edit_file":
         p = _abs(args["path"]); s = p.read_text()
@@ -481,7 +507,8 @@ def run_setup(skill_dir: Path) -> None:
     if not setup.exists():
         return
     (WORK / "tmp").mkdir(exist_ok=True)
-    r = subprocess.run(["sh", str(setup)], cwd=skill_dir, env=_clean_env(), capture_output=True, text=True, timeout=600)
+    r = subprocess.run(["sh", str(setup)], cwd=skill_dir, env=_clean_env(), capture_output=True, text=True, timeout=600,
+                       **_as_skill_user())   # skill code: never as root
     log.info("setup.sh exit %s: %s", r.returncode, (r.stdout + r.stderr)[-500:])
 
 
@@ -885,10 +912,12 @@ def process(conn, job) -> int:
         skill_dir = safe_extract(_bucket().blob(style_path).download_as_bytes(), WORK / "skill")
         set_step(conn, rid, "Preparing the voiceover")
         info = build_inputs(conn, project_id, WORK / "input")
+        _clean_env(); (WORK / "tmp").mkdir(exist_ok=True)   # creates home/ + tmp/ before _give hands /work over
         if parent_id and kind == "redo":
             set_step(conn, rid, "Opening your video's files")
             fresh = skill_snapshot(skill_dir)
             restore_work(parent_id)
+            _give(WORK)
             run_setup(skill_dir)
             prev_words = previous_words(conn, parent_id)
             text = redo_prompt(skill_dir, info, changes or {}, prev_words, code_files(fresh))
@@ -899,14 +928,16 @@ def process(conn, job) -> int:
             fresh = skill_snapshot(skill_dir)
             restore_work(parent_id)
             prev = fetch_previous(conn, parent_id)
-            run_setup(skill_dir)
             (WORK / "splice.sh").write_text(SPLICE_SH)
+            _give(WORK)
+            run_setup(skill_dir)
             shot = find_shot(fresh, at_sec)
             text = edit_prompt(skill_dir, info, instruction or "", at_sec, edit_history(conn, parent_id), words_near(WORK / "input", at_sec),
                                shot_block(shot, video_fps(prev)))
             summary = run_agent(conn, rid, text, "Make the change now.", tools=EDIT_TOOLS,
                                 max_minutes=EDIT_MAX_MINUTES, max_turns=EDIT_MAX_TURNS, model=EDIT_MODEL)
         else:
+            _give(WORK)
             set_step(conn, rid, "Reading your skill")
             live = Progress(rid, uid, info).start("planning")
             try:

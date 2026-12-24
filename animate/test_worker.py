@@ -47,7 +47,7 @@ def _block(**kw):
 SCRIPT = [
     [("read_file", {"path": "/work/skill/SKILL.md"})],
     [("progress", {"note": "Rendering"}),
-     ("bash", {"command": "env | grep -c DATABASE_URL; ffmpeg -v error -y -f lavfi -i color=c=orange:s=1080x1920:d=2 -i input/voice.wav "
+     ("bash", {"command": "env | grep -c DATABASE_URL; cat /proc/[0-9]*/environ 2>/dev/null | grep -ac DATABASE_URL; ffmpeg -v error -y -f lavfi -i color=c=orange:s=1080x1920:d=2 -i input/voice.wav "
                           "-c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output/final.mp4 && ffmpeg -v error -y -ss 0.5 -i output/final.mp4 -frames:v 1 output/still.jpg; "
                           "python3 -c \"import json;print(len(json.load(open('input/words.json'))))\""})],
     [("view_image", {"path": "output/still.jpg"}), ("write_file", {"path": "r001.py", "content": "print('shots')"}),
@@ -121,7 +121,7 @@ def test_render_end_to_end(tmp_path, monkeypatch):
     words = json.loads((work / "input/words.json").read_text())
     assert words[0][2] == "in" and words[3][2] == "tree" and words[4][0] >= 1.5   # 2nd line shifted by the 1st line's length
     bash_out = fake.seen[2][-1]["content"]
-    assert bash_out.startswith("0") and "[exit 0]" in bash_out              # the agent's shell has no DATABASE_URL
+    assert bash_out.startswith("0\n0") and "[exit 0]" in bash_out          # no DATABASE_URL in the shell env or via /proc
     assert fake.seen[3][0]["content"][0]["type"] == "image"                 # view_image sends the picture back
 
     # nothing queued → clean exit

@@ -250,6 +250,8 @@ def chat_edit(account_id: str, project_id: str, body: ChatBody, uid: str = Depen
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             animate._check_project(cur, account_id, project_id)
+            if not animate.has_access(cur, uid):   # edits and redos run the skill's code too
+                raise HTTPException(status_code=403, detail=animate.NO_ACCESS)
             r = _done_render(cur, project_id)
             if r is None:
                 raise HTTPException(status_code=409, detail="no finished video to edit yet")
@@ -328,6 +330,8 @@ def redo_script_voice(account_id: str, project_id: str, body: RedoBody, uid: str
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             animate._check_project(cur, account_id, project_id)
+            if not animate.has_access(cur, uid):   # edits and redos run the skill's code too
+                raise HTTPException(status_code=403, detail=animate.NO_ACCESS)
             r = _done_render(cur, project_id)
             if r is None:
                 raise HTTPException(status_code=409, detail="no finished video to change yet")
@@ -400,6 +404,10 @@ def warm_studio(account_id: str, project_id: str, uid: str = Depends(verify_id_t
     """Studio opened: start an animate execution now, so it is up (it waits ~10 min)
     by the time the creator asks for a change. At most one start per 5 min."""
     assert_account_owner(account_id, uid)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            if not animate.has_access(cur, uid):
+                return {"started": False}
     now = time.time()
     if now - _last_warm["t"] < 300:
         return {"started": False}

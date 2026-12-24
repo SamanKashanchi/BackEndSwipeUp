@@ -5,6 +5,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg libcairo2 fontconfig fonts-dejavu-core ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
+# The agent's shell (and the skill's code) runs as this user, not root.
+RUN useradd -m -u 10001 skill
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt

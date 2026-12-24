@@ -46,6 +46,7 @@ def env(monkeypatch, tmp_path):
         f = bucket / p.replace("/", "__")
         return str(f)
     monkeypatch.setattr(studio, "get_pool", lambda: pool)
+    monkeypatch.setattr(studio.animate, "EMAIL", lambda uid: "")
     monkeypatch.setattr(studio, "assert_account_owner", lambda a, u: None)
     monkeypatch.setattr(studio, "DOWNLOAD", lambda p, d: shutil.copy(fpath(p), d))
     monkeypatch.setattr(studio, "UPLOAD", lambda s, p: shutil.copy(s, fpath(p)))
@@ -56,6 +57,8 @@ def env(monkeypatch, tmp_path):
     app.dependency_overrides[verify_id_token] = lambda: "uid1"
     with pool.connection() as conn:
         conn.execute("DELETE FROM projects")
+        conn.execute("DELETE FROM animate_access")
+        conn.execute("INSERT INTO animate_access (who) VALUES ('uid1')")
         pid = conn.execute("INSERT INTO projects (account_id, user_id, video_id, status) VALUES ('acc1', 'uid1', 'v1', 'exported')"
                            " RETURNING project_id").fetchone()[0]
         conn.commit()
@@ -203,3 +206,18 @@ def test_redo_script_and_voice_with_undo(env, monkeypatch):
     assert out["script"]["beats"][1]["text"] == "Two." and out["script"]["voice_id"] == v1
     with pool.connection() as conn:
         assert conn.execute("SELECT storage_path FROM voiceover_lines WHERE project_id = %s AND beat_index = 1", (pid,)).fetchone()[0] == "vo/1-old.mp3"
+
+
+def test_edits_need_animate_access(env, monkeypatch):
+    c, pid, pool, fpath = env
+    started = []
+    monkeypatch.setattr(studio.animate, "START_JOB", lambda: started.append(1))
+    monkeypatch.setattr(studio, "_last_warm", {"t": 0})
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, status, video_path)"
+                     " VALUES (%s, 'acc1', 'uid1', 's', 'done', 'remixes/uid1/animate/r.mp4')", (pid,))
+        conn.execute("DELETE FROM animate_access")
+        conn.commit()
+    assert c.post(f"/account/acc1/projects/{pid}/studio/edits", json={"text": "make it blue"}).status_code == 403
+    assert c.post(f"/account/acc1/projects/{pid}/studio/redo", json={"beats": ["a"], "voice_id": "v"}).status_code == 403
+    assert c.post(f"/account/acc1/projects/{pid}/studio/warm").json() == {"started": False} and not started
