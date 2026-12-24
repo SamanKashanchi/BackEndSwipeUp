@@ -10,6 +10,7 @@ Endpoints:
   GET    /niches                — preset niches + creators (see preset_niches.py)
   GET/PUT /account/{id}/preset-niches — a channel's picked preset niches
   /script/*               — Animation script builder (see script.py)
+  /posting/*              — auto-posting via Upload-Post (see posting.py)
 
 The feed engine (GET /feed) lives in feed.py — newest unseen videos from
 the account's tracked creators (account_creators), with a per-creator
@@ -52,6 +53,7 @@ from animate import router as animate_router
 from studio import router as studio_router
 from sandbox import router as sandbox_router
 from video_insight import router as video_insight_router
+from posting import router as posting_router
 import refresh_trigger
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -162,6 +164,7 @@ app.include_router(studio_router)
 app.include_router(sandbox_router)
 # Library side panel: stats + transcript summary for a saved video
 app.include_router(video_insight_router)
+app.include_router(posting_router)
 
 
 @app.get("/health")
