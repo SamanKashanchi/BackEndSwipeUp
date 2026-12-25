@@ -96,6 +96,7 @@ def test_generate_all_then_redo_one_line(env):
 
     audio = c.get(f"/account/acc1/projects/{pid}/voiceover/2.mp3")
     assert audio.status_code == 200 and audio.content == b"MP3:" + BEATS[2]["text"].encode()
+    assert audio.headers["cache-control"] == "private, no-store"  # a redo must not play the old take
     assert c.get(f"/account/acc2/projects/{pid}/voiceover/2.mp3").status_code == 404
 
 

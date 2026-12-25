@@ -595,7 +595,9 @@ def voiceover_audio(account_id: str, project_id: str, beat_index: int,
     except Exception as exc:
         log.error("voiceover audio %s: %s", r[0], exc)
         raise HTTPException(status_code=502, detail="could not load the voiceover")
-    return Response(content=data, media_type="audio/mpeg", headers={"Cache-Control": "private, max-age=3600"})
+    # A redo replaces the take behind this same URL, so the browser must not
+    # keep an old copy (it played the previous speed/style after a redo).
+    return Response(content=data, media_type="audio/mpeg", headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/voice/preview/{voice_id}.mp3")
