@@ -324,6 +324,23 @@ class FinishBody(BaseModel):
     cuts: bool = False        # the worker uploaded edited.mp4 = the parent's timeline cuts on the new video
     draw: dict | None = None  # kit style: how the browser draws the frames (see clean_draw)
     library: dict | None = None  # {added: [{name, what}], files: [...]}: new pieces saved into the style
+    steps: list | None = None    # per Claude step: tokens, cost, tools (renders.steps, migration 0049)
+
+
+STEP_KEYS = {"turn": int, "s": int, "in": int, "cache_write": int, "cache_read": int, "out": int, "cost": (int, float), "pruned": int}
+
+
+def clean_steps(steps: list | None) -> list | None:
+    if not isinstance(steps, list):
+        return None
+    out = []
+    for st in steps[:200]:
+        if not isinstance(st, dict):
+            continue
+        row = {k: st[k] for k, t in STEP_KEYS.items() if isinstance(st.get(k), t) and not isinstance(st.get(k), bool)}
+        row["tools"] = [str(x)[:120] for x in (st.get("tools") or [])[:12]]
+        out.append(row)
+    return out or None
 
 
 def clean_library(d: dict | None) -> dict | None:
@@ -406,6 +423,9 @@ def finish(body: FinishBody, authorization: str | None = Header(default=None)) -
                         log.error("could not restore inputs of %s: %s", s["parent_id"], exc)
                 cur.execute("UPDATE renders SET status = 'failed', error = %s, finished_at = NOW() WHERE render_id = %s",
                             ((body.error or "Something went wrong.")[:500], rid))
+            steps = clean_steps(body.steps)
+            if steps:
+                cur.execute("UPDATE renders SET steps = %s::jsonb WHERE render_id = %s", (json.dumps(steps), rid))
             cur.execute("UPDATE sandbox_sessions SET render_id = NULL, expires_at = NOW() + make_interval(secs => %s)"
                         " WHERE token_hash = %s", (IDLE_SECONDS, s["hash"]))
         conn.commit()

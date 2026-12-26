@@ -398,10 +398,13 @@ def test_new_pieces_go_back_into_style(tmp_path, monkeypatch):
     monkeypatch.setattr(worker.anthropic, "Anthropic", lambda **kw: fake)
     new_ticket(conn, monkeypatch)
     assert worker.main() == 0
-    assert "NEW THINGS FOR THE STYLE" in fake.system[0]
+    assert "NEW THINGS FOR THE STYLE" in fake.system[0] and "Make a video." in fake.system[0]   # SKILL.md preloaded
     with conn.cursor() as cur:
-        cur.execute("SELECT status FROM renders WHERE render_id = %s", (rid,))
-        assert cur.fetchone()[0] == "done"
+        cur.execute("SELECT status, steps FROM renders WHERE render_id = %s", (rid,))
+        st, steps = cur.fetchone()
+        assert st == "done"
+    assert len(steps) == 2 and steps[0]["tools"][0].startswith("write_file skill/mystyle/kit/things.js") and steps[0]["cost"] > 0
+    with conn.cursor() as cur:
         cur.execute("SELECT account_id, storage_path FROM animation_styles ORDER BY account_id")
         paths = dict(cur.fetchall())
     assert paths["acc2"] == "styles/acc1/s.zip"                                  # someone else's row: untouched
@@ -410,3 +413,19 @@ def test_new_pieces_go_back_into_style(tmp_path, monkeypatch):
     assert z.read("mystyle/kit/things.js").decode().count("goat") == 1
     assert "mystyle/SKILL.md" in z.namelist() and not any("films" in n for n in z.namelist())
     assert (root / "styles/acc1/s.zip").exists()                                  # old zip kept for past renders
+
+
+def test_prune_history_cuts_old_outputs_only():
+    big = "x" * 30_000
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    for i in range(4):
+        msgs.append({"role": "assistant", "content": [{"type": "tool_use", "id": f"a{i}", "name": "write_file",
+                                                        "input": {"path": f"f{i}", "content": big}}]})
+        msgs.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"a{i}", "content": big}]})
+    assert worker.prune_history(msgs[:5]) == 0                       # too little old text: leave the cache alone
+    cut = worker.prune_history(msgs)
+    assert cut > 100_000
+    assert len(msgs[1]["content"][0]["input"]["content"]) < 400 and "removed to save space" in msgs[2]["content"][0]["content"]
+    assert msgs[-1]["content"][0]["content"] == big and msgs[-2]["content"][0]["input"]["content"] == big   # recent stays whole
+    assert worker.prune_history(msgs) == 0                           # already pruned
+    assert "pruned" not in json.dumps(worker._api_messages(msgs))
