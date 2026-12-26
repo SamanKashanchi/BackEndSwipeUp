@@ -44,7 +44,7 @@ jobs:
           API_URL=$(gcloud run services describe swipeup-api --region "$REGION" --project "$PROJECT" --format='value(status.url)')
           gcloud run jobs deploy "$JOB" --source animate \
             --region "$REGION" --project "$PROJECT" \
-            --cpu 4 --memory 8Gi --task-timeout 3600 --max-retries 0 --tasks 1 \
+            --cpu 8 --memory 16Gi --task-timeout 3600 --max-retries 0 --tasks 1 \
             --service-account "animate-sandbox@$PROJECT.iam.gserviceaccount.com" \
             --network sandbox-net --subnet sandbox-subnet --vpc-egress all-traffic \
             --set-env-vars "SWIPEUP_API_URL=$API_URL" --clear-secrets --quiet
