@@ -78,7 +78,10 @@ def test_every_writing_step_gets_the_rules(client, monkeypatch):
     for prompt, _, _ in client.calls:
         assert "No moral." in prompt and "never laughs" in prompt and "A quiet look." not in prompt
     assert "in this order: comparison, list, " in client.calls[0][0]
-    assert client.post("/script/source", json=BRIEF).json()["style_emotion"] == "amused"
+    r = client.post("/script/source", json=BRIEF).json()
+    assert r["original_emotion"] == r["style_emotion"] == "amused"
+    assert len(client.calls) == 5  # the skill knows the feeling: no AI call
+    assert r["video"]["video_id"]
 
 
 def test_without_rules_nothing_changes(client):
@@ -89,7 +92,8 @@ def test_without_rules_nothing_changes(client):
 
 def test_options_tell_what_the_skill_decided(client, monkeypatch):
     assert client.get("/script/options").json()["style"] is None
-    monkeypatch.setattr(script, "_account_style", lambda cur, a: script.parse_style_script(MD) if a == "acc1" else {})
+    monkeypatch.setattr(script, "_style_path", lambda cur, a: a)
+    monkeypatch.setattr(script, "_channel_style", lambda p: script.parse_style_script(MD) if p == "acc1" else {})
     monkeypatch.setattr(script, "get_pool", MagicMock())
     r = client.get("/script/options", params={"account_id": "acc1"}).json()
     assert r["style"] == {"feeling": "amused", "structure": "story", "hooks": ["comparison", "list"], "length": 55}

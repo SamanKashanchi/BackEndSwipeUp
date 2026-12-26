@@ -3,6 +3,7 @@
 GET  /script/options     emotions, hook types, structures (one source of truth); with
                          ?account_id= also what the channel's own skill has decided
 POST /script/source      a saved Reel: its caption/metrics + topic + the feeling it gave
+                         (a skill with its own feeling answers at once, without AI)
 POST /script/hooks       3 hooks for (topic, emotion) + the structure that fits best
 POST /script/build       the 5-beat script (beat 1 = the picked hook)
 POST /script/beat        rewrite one beat ("Redo")
@@ -114,7 +115,8 @@ def script_options(account_id: str | None = None, uid: str = Depends(verify_id_t
     if account_id:
         assert_account_owner(account_id, uid)
         with get_pool().connection() as conn, conn.cursor() as cur:
-            style = _account_style(cur, account_id)
+            path = _style_path(cur, account_id)
+        style = _channel_style(path)
     return {
         "style": {k: style[k] for k in ("feeling", "structure", "hooks", "length")} if style else None,
         "emotions": EMOTIONS,
@@ -326,10 +328,11 @@ def _channel_style(path: str | None) -> dict:
         return {}
 
 
-def _account_style(cur, account_id: str) -> dict:
+def _style_path(cur, account_id: str) -> str | None:
+    """Only the path: the zip is downloaded after the connection went back to the pool."""
     cur.execute("SELECT storage_path FROM animation_styles WHERE account_id = %s", (account_id,))
     row = cur.fetchone()
-    return _channel_style(row[0] if row else None)
+    return row[0] if row else None
 
 
 def channel_rules(ctx: dict, emotion: str | None) -> str:
@@ -485,10 +488,10 @@ def _context(brief: Brief) -> dict:
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             video = _fetch_video(cur, brief.video_id)
-            style = _account_style(cur, brief.account_id)
+            path = _style_path(cur, brief.account_id)
     if video is None:
         raise HTTPException(status_code=404, detail="saved Reel not found")
-    return {"video": video, "style": style}
+    return {"video": video, "style": _channel_style(path)}
 
 
 def _brief_text(ctx: dict) -> str:
@@ -546,6 +549,13 @@ def script_source(body: SourceBody, uid: str = Depends(verify_id_token)) -> dict
     brief = Brief(account_id=body.account_id, video_id=body.video_id)
     ctx = _context(brief)
     v = ctx["video"]
+    video = {k: v[k] for k in ("video_id", "platform", "handle", "caption", "views", "duration", "thumbnail")}
+    feeling = (ctx.get("style") or {}).get("feeling")
+    if feeling:
+        # The channel's skill has decided the feeling. The app preselects original_emotion and
+        # shows nothing else from the reading, so there is no AI call to wait for.
+        return {"video": video, "has_transcript": bool(v["transcript"]), "topic": "", "pattern": "",
+                "original_emotion": feeling, "style_emotion": feeling, "ai": _ai()}
     emotions = ", ".join(f"{e['id']} ({e['line']})" for e in EMOTIONS)
     out: SourceOut = _call(
         f"{_brief_text(ctx)}\n\n"
@@ -557,11 +567,11 @@ def script_source(body: SourceBody, uid: str = Depends(verify_id_token)) -> dict
         model=body.model,
     )
     return {
-        "video": {k: v[k] for k in ("video_id", "platform", "handle", "caption", "views", "duration", "thumbnail")},
+        "video": video,
         "has_transcript": bool(v["transcript"]),
         "topic": out.topic,
         "original_emotion": out.original_emotion,
-        "style_emotion": (ctx.get("style") or {}).get("feeling"),
+        "style_emotion": None,
         "pattern": out.pattern,
         "ai": _ai(),
     }
