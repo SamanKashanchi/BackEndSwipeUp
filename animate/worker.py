@@ -33,6 +33,7 @@ ANIMATE_EDIT_MAX_TURNS (60), ANIMATE_LINGER_SECONDS (600).
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -120,10 +121,15 @@ class Api:
                     f.write(chunk)
         return dest
 
-    def finish(self, ok: bool, reply: str = "", error: str = "", cuts: bool = False, draw: dict | None = None) -> None:
+    def finish(self, ok: bool, reply: str = "", error: str = "", cuts: bool = False, draw: dict | None = None,
+               library: dict | None = None) -> None:
         body = {"ok": ok, "reply": reply[:500], "error": error[:500], "cuts": cuts}
         if draw is not None:
             body["draw"] = draw
+        if library is not None:
+            body["library"] = library
+        if getattr(self, "steps", None):
+            body["steps"] = self.steps[-200:]
         self.post("finish", body)
 
     def bye(self) -> None:
@@ -245,6 +251,10 @@ EDIT_TOOLS = TOOLS[:-1] + [
      "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}},
 ]
 
+LIBRARY_RULE = """NEW THINGS FOR THE STYLE: if this video needs an object, prop, set, pose, character or effect that the skill's library doesn't have yet, add it to the library itself, the way the skill says new pieces are added (its library file, its list of things / poses, and its own test), not as one-off code inside this video's own files. Draw it in the same look as the existing pieces and keep it general (no words, names or details that only this story uses), so later videos can reuse it. Don't change or remove existing pieces. If you added anything, write /work/output/library.json:
+{{"added": [{{"name": "short name", "what": "one line: what it is and how to use it"}}], "files": ["every library file you changed or added, as a path relative to {skill_dir}"]}}
+List only library files, never this video's own plan, script, film or sound files. Run the skill's own checks after adding. Skip library.json if you added nothing."""
+
 NOTES_RULE = ("Before you call done, write /work/NOTES.md for whoever edits this video later: which files make the video, "
               "the exact commands to render and to mix the sound, and one line per shot with its time range and what it shows.")
 
@@ -282,6 +292,26 @@ def browser_prompt(skill_dir: Path, info: dict) -> str:
 Be quick and cheap: this should take a few minutes. Read only the files the skill tells you to, write the plan once, fix only what the checks name. Call progress with a short note at each stage (the creator sees it). Before done, write /work/NOTES.md: the plan files and the exact commands that made the plan and the sound."""
 
 
+WORK_RULE = """HOW TO WORK CHEAPLY: every step re-sends the whole conversation, so the number of steps and the size of tool outputs are what this video costs.
+- Read everything you need in as few steps as possible: several read_file calls in ONE reply, not one file per reply. SKILL.md is already below; don't read it again.
+- Skim big files with bash (grep -n, head, sed -n 'a,bp') instead of reading them whole, and pipe long command output through tail -n 40.
+- Write each plan file once, complete, then run the skill's checks. Fix only what a check names, with edit_file, not by rewriting whole files.
+- Do several independent things in one reply (e.g. write the plan and the sound cues, then run both checks in one bash call)."""
+
+
+def skill_preload(skill_dir: Path, limit: int = 40_000) -> str:
+    """SKILL.md and the folder's file list, put into the cached system prompt so the agent doesn't spend steps on them."""
+    try:
+        text = (skill_dir / "SKILL.md").read_text(errors="replace")
+    except OSError:
+        return ""
+    files = sorted(str(p.relative_to(skill_dir)) for p in skill_dir.rglob("*")
+                   if p.is_file() and "__pycache__" not in p.parts and "node_modules" not in p.parts)
+    listing = "\n".join(files[:300]) + (f"\n... and {len(files) - 300} more" if len(files) > 300 else "")
+    return (f"\n\n<file path=\"{skill_dir}/SKILL.md\">\n{text[:limit]}\n</file>\n\n"
+            f"Files in {skill_dir}:\n{listing}")
+
+
 def system_prompt(skill_dir: Path, info: dict) -> str:
     browser = browser_prompt(skill_dir, info) if draws_in_browser(skill_dir) else ""
     RENDER_PART = f"""Deliver /work/output/final.mp4 (the format the skill asks for; if it does not say: 1080x1920, H.264, AAC, voice on top). Work inside /work (scratch space is yours). Run the skill's setup once if it has one. Check stills before the full render, fix what looks wrong, then render once and check the result with ffprobe and a few frames. Use every CPU core for the render (several processes) when the skill shows how.
@@ -289,7 +319,7 @@ def system_prompt(skill_dir: Path, info: dict) -> str:
 You have about {int(MAX_MINUTES)} minutes in total, so do not loop on polish: one round of stills, fixes, then the full render. Call progress with a short note at each stage (the creator sees it). {NOTES_RULE} Call done when final.mp4 is ready."""
     return f"""You are the animation renderer inside SwipeUp Animation. A creator uploaded their own animation skill; your job is to make ONE finished video with it, exactly the way they would on their own computer with Claude Code.
 
-The skill folder is {skill_dir} . Read {skill_dir}/SKILL.md first and follow it. Its workflow, style rules, file names and tools win over anything you would do by default. Copy the closest worked example in the skill rather than starting from scratch.
+The skill folder is {skill_dir} . Its SKILL.md is at the end of these instructions: follow it. Its workflow, style rules, file names and tools win over anything you would do by default. Copy the closest worked example in the skill rather than starting from scratch.
 
 Inputs (already prepared from the creator's Studio project, in /work/input):
 - script.txt: the script as spoken.
@@ -302,7 +332,11 @@ This machine has no internet. If the skill records its own voice or calls a voic
 
 {browser or RENDER_PART}
 
-There is no human to ask: decide yourself."""
+{LIBRARY_RULE.format(skill_dir=skill_dir)}
+
+{WORK_RULE}
+
+There is no human to ask: decide yourself.{skill_preload(skill_dir)}"""
 
 
 def shot_block(shot, fps: float) -> str:
@@ -440,6 +474,63 @@ def _move_cache_mark(messages: list) -> None:
         last[-1]["cache_control"] = {"type": "ephemeral"}
 
 
+KEEP_RECENT = 4            # the last few messages always stay whole
+PRUNE_AT = 60_000          # chars of old, prunable text before one prune pass (keeps the prompt cache stable in between)
+
+
+def _prunable(m: dict) -> int:
+    n = 0
+    for b in m["content"] if isinstance(m["content"], list) else []:
+        if not isinstance(b, dict) or b.get("pruned"):
+            continue
+        if b.get("type") == "tool_result":
+            c = b.get("content")
+            n += len(c) if isinstance(c, str) and len(c) > 1200 else (20_000 if isinstance(c, list) else 0)
+        elif b.get("type") == "tool_use" and b.get("name") in ("write_file", "edit_file"):
+            n += sum(len(str(v)) for k, v in b.get("input", {}).items() if k in ("content", "old", "new") and len(str(v)) > 600)
+    return n
+
+
+def prune_history(messages: list) -> int:
+    """Each step re-sends the whole conversation, so old file reads, check outputs, pictures and
+    the text of files already written are cut to a short note once they pile up. Returns chars cut."""
+    old = messages[1:-KEEP_RECENT] if len(messages) > KEEP_RECENT + 1 else []
+    if sum(_prunable(m) for m in old) < PRUNE_AT:
+        return 0
+    cut = 0
+    for m in old:
+        for b in m["content"] if isinstance(m["content"], list) else []:
+            if not isinstance(b, dict) or b.get("pruned"):
+                continue
+            if b.get("type") == "tool_result":
+                c = b.get("content")
+                if isinstance(c, list):
+                    b["content"] = "[picture viewed earlier, removed to save space]"
+                    cut += 20_000
+                elif isinstance(c, str) and len(c) > 1200:
+                    b["content"] = c[:400] + f"\n[... {len(c) - 600} chars of this older output removed to save space; read or run it again if you need it ...]\n" + c[-200:]
+                    cut += len(c) - 600
+                else:
+                    continue
+                b["pruned"] = True
+            elif b.get("type") == "tool_use" and b.get("name") in ("write_file", "edit_file"):
+                inp = b.get("input", {})
+                for k in ("content", "old", "new"):
+                    v = inp.get(k)
+                    if isinstance(v, str) and len(v) > 600:
+                        inp[k] = v[:200] + f"\n[... {len(v) - 200} chars, saved in the file; read it if you need it ...]"
+                        cut += len(v) - 200
+                b["pruned"] = True
+    return cut
+
+
+def _api_messages(messages: list) -> list:
+    """The conversation without our bookkeeping keys."""
+    return [{"role": m["role"], "content": [{k: v for k, v in b.items() if k != "pruned"} if isinstance(b, dict) else b
+                                            for b in m["content"]] if isinstance(m["content"], list) else m["content"]}
+            for m in messages]
+
+
 class CannotDo(Exception):
     """The edit agent said the request can't be done (shown to the creator)."""
 
@@ -450,6 +541,10 @@ def claude_client(api):
     return anthropic.Anthropic(base_url=f"{API_URL}/sandbox", api_key=api.token, max_retries=3, timeout=900.0)
 
 
+def _tool_label(a: dict) -> str:
+    return str(a.get("path") or a.get("command") or a.get("note") or a.get("summary") or "")[:100]
+
+
 def run_agent(api, rid, system_text: str, first: str, tools=None, max_minutes: float = MAX_MINUTES, max_turns: int = MAX_TURNS,
               model: str = MODEL) -> str:
     # Claude goes through swipeup-api: it adds the key, sets the model and stops at the cost cap.
@@ -457,6 +552,7 @@ def run_agent(api, rid, system_text: str, first: str, tools=None, max_minutes: f
     ctx = {"api": api, "rid": rid, "done": None, "cannot": None, "edit": tools is not None and tools is not TOOLS}
     messages = [{"role": "user", "content": [{"type": "text", "text": first}]}]
     usage = {"in": 0, "out": 0, "cost": 0.0}
+    steps = ctx["steps"] = api.steps = []     # per-step cost, sent with finish (renders.steps)
     t0 = time.monotonic()
     system = [{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}]
     tools = tools or TOOLS
@@ -466,9 +562,11 @@ def run_agent(api, rid, system_text: str, first: str, tools=None, max_minutes: f
             raise RuntimeError("ran out of time")
         if left < 8 and turn % 5 == 0:
             messages[-1]["content"].append({"type": "text", "text": f"[{left:.0f} minutes left: finish the render and call done now.]"})
+        cut = prune_history(messages)
         _move_cache_mark(messages)
         try:
-            with client.messages.stream(model=model, max_tokens=32000, system=system, tools=tools, messages=messages) as stream:
+            with client.messages.stream(model=model, max_tokens=32000, system=system, tools=tools,
+                                        messages=_api_messages(messages)) as stream:
                 msg = stream.get_final_message()
         except anthropic.APIStatusError as exc:
             if exc.status_code == 402:
@@ -478,7 +576,11 @@ def run_agent(api, rid, system_text: str, first: str, tools=None, max_minutes: f
         cin = (u.input_tokens or 0); cw = getattr(u, "cache_creation_input_tokens", 0) or 0; cr = getattr(u, "cache_read_input_tokens", 0) or 0
         usage["in"] += cin + cw + cr; usage["out"] += u.output_tokens or 0
         p_in, p_out = PRICES.get(model, (4, 20))
-        usage["cost"] += (cin * p_in + cw * p_in * 1.25 + cr * p_in * 0.05 + (u.output_tokens or 0) * p_out) / 1e6
+        step_cost = (cin * p_in + cw * p_in * 1.25 + cr * p_in * 0.05 + (u.output_tokens or 0) * p_out) / 1e6
+        usage["cost"] += step_cost
+        steps.append({"turn": turn, "s": round(time.monotonic() - t0), "in": cin, "cache_write": cw, "cache_read": cr,
+                      "out": u.output_tokens or 0, "cost": round(step_cost, 4), "pruned": cut,
+                      "tools": [f"{b.name} {_tool_label(b.input)}"[:120] for b in msg.content if b.type == "tool_use"]})
         messages.append({"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in msg.content]})
         calls = [b for b in msg.content if b.type == "tool_use"]
         if not calls:
@@ -571,6 +673,68 @@ def finish_draw_upload(api, skill_dir: Path) -> dict:
     except Exception as exc:
         log.warning("work.zip upload failed: %s", exc)
     return draw
+
+
+LIB_EXT = {".js", ".mjs", ".ts", ".py", ".json", ".md", ".txt", ".svg", ".css", ".html", ".glsl", ".yaml", ".yml"}
+
+
+def file_hashes(root: Path) -> dict:
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
+
+
+def library_update(skill_dir: Path, style_zip: bytes, before: dict) -> tuple[dict, Path] | None:
+    """New pieces the agent added to the style's library (output/library.json) -> the style zip with
+    those files swapped in, so the next video of this style has them. Only listed library files that
+    really changed go back; this video's own films / plans never do."""
+    lib_file = WORK / "output" / "library.json"
+    if not lib_file.is_file() or not _inside_work(lib_file):
+        return None
+    try:
+        lib = json.loads(lib_file.read_text())
+    except ValueError:
+        log.warning("library.json is not JSON")
+        return None
+    root = WORK / "skill"
+    added = [{"name": str(a.get("name", ""))[:60], "what": str(a.get("what", ""))[:200]}
+             for a in (lib.get("added") or []) if isinstance(a, dict) and a.get("name")][:20]
+    files = {}
+    for f in (lib.get("files") or [])[:40]:
+        p = (skill_dir / str(f)).resolve()
+        try:
+            rel = str(p.relative_to(root.resolve()))
+        except ValueError:
+            continue
+        parts = Path(rel).parts
+        if (not p.is_file() or p.suffix.lower() not in LIB_EXT or p.stat().st_size > 2_000_000
+                or {"films", "film", "output", "node_modules", "__pycache__"} & {x.lower() for x in parts}):
+            continue
+        if hashlib.sha256(p.read_bytes()).hexdigest() != before.get(rel):
+            files[rel] = p
+    if not added or not files:
+        return None
+    out = WORK / "tmp" / "style.zip"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(style_zip)) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for i in src.infolist():
+            if i.filename not in files:
+                dst.writestr(i, src.read(i))
+        for rel, p in files.items():
+            dst.write(p, rel)
+    log.info("style library: %s in %s", [a["name"] for a in added], list(files))
+    return {"added": added, "files": sorted(files)}, out
+
+
+def send_library(api, skill_dir: Path, style_zip: bytes, before: dict) -> dict | None:
+    try:
+        up = library_update(skill_dir, style_zip, before)
+        if up is None:
+            return None
+        api.upload("style.zip", up[1])
+        return up[0]
+    except Exception as exc:   # the video still ships without it
+        log.warning("style library not saved: %s", exc)
+        return None
 
 
 def restore_work(api, parent: dict) -> None:
@@ -961,6 +1125,7 @@ def _main(api) -> int:
 
 def process(api, job: dict) -> int:
     rid, uid, parent_id, kind = job["render_id"], job["user_id"], job.get("parent_id"), job.get("kind")
+    api.steps = []
     parent, instruction, at_sec, changes = job.get("parent") or {}, job.get("instruction"), job.get("at_sec"), job.get("changes")
     log.info("render %s project %s%s", rid, job["project_id"], f" (edit of {parent_id})" if parent_id else "")
     try:
@@ -969,7 +1134,9 @@ def process(api, job: dict) -> int:
         (WORK / "output").mkdir(parents=True)
         (WORK / "tmp").mkdir()
         api.step("Loading your style")
-        skill_dir = safe_extract(api.download(job["style_url"], WORK / "tmp" / "skill.zip").read_bytes(), WORK / "skill")
+        style_zip = api.download(job["style_url"], WORK / "tmp" / "skill.zip").read_bytes()
+        skill_dir = safe_extract(style_zip, WORK / "skill")
+        before = file_hashes(WORK / "skill")
         (WORK / "tmp" / "skill.zip").unlink()
         api.step("Preparing the voiceover")
         info = build_inputs(api, job, WORK / "input")
@@ -1003,13 +1170,13 @@ def process(api, job: dict) -> int:
             api.step("Reading your skill")
             live = Progress(rid, uid, info, upload=lambda path, data, ctype: api.live(path.rsplit("/", 1)[1], data)).start("planning")
             try:
-                summary = run_agent(api, rid, system_prompt(skill_dir, info), "Make the video now. Start by reading the SKILL.md.")
+                summary = run_agent(api, rid, system_prompt(skill_dir, info), "Make the video now. SKILL.md is in your instructions; read the other files it tells you to (together, in one step).")
             finally:
                 live.stop("finishing")
         if not parent_id and (WORK / "output" / "draw.json").exists():
             api.step("Sending the plan to your device")
             draw = finish_draw_upload(api, skill_dir)
-            api.finish(True, reply=summary or "", draw=draw)
+            api.finish(True, reply=summary or "", draw=draw, library=send_library(api, skill_dir, style_zip, before))
             log.info("render %s planned for the browser: %s", rid, (summary or "")[:300])
             return 0
         api.step("Uploading the video")
@@ -1018,7 +1185,8 @@ def process(api, job: dict) -> int:
         if parent_id and kind != "redo":     # a redo changes the timing, so old cuts don't fit
             api.step("Putting your cuts back")
             cuts = carry_cuts(api, parent)
-        api.finish(True, reply=summary or "", cuts=cuts)
+        library = None if parent_id else send_library(api, skill_dir, style_zip, before)
+        api.finish(True, reply=summary or "", cuts=cuts, library=library)
         log.info("render %s done: %s", rid, (summary or "")[:300])
         return 0
     except CannotDo as exc:

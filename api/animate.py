@@ -315,6 +315,39 @@ def put_style(account_id: str, body: StyleBody, uid: str = Depends(verify_id_tok
     return {"style": _style_out(row)}
 
 
+# ── new pieces go back into the style ────────────────────────────────────────
+# When a video needed something the style's library didn't have, the agent adds it to the library
+# and the worker uploads the style zip with it (renders/{rid}/style.zip). Once that video is done
+# (drawn, for kit styles) the zip becomes the style for every channel of this user that used the
+# old zip. If the style changed in between (a new upload, another video's pieces), it is skipped
+# rather than overwriting the newer one. Old zips stay: past renders point at them.
+
+def promote_style(cur, rid: str) -> list[str]:
+    cur.execute("SELECT user_id, account_id, style_path FROM renders WHERE render_id = %s", (rid,))
+    row = cur.fetchone()
+    if row is None or not row[2]:
+        return []
+    uid, account_id, old = row
+    try:
+        data = GET(f"renders/{rid}/style.zip")
+        info = inspect_skill_zip(data)
+    except Exception as exc:
+        log.warning("style update %s unusable: %s", rid, getattr(exc, "detail", exc))
+        return []
+    new_path = f"styles/{account_id}/{uuid.uuid4()}.zip"
+    PUT(new_path, data)
+    cur.execute("UPDATE animation_styles SET storage_path = %s, file_count = %s, size_bytes = %s"
+                " WHERE user_id = %s AND storage_path = %s RETURNING account_id",
+                (new_path, info["file_count"], info["size"], uid, old))
+    accounts = [r[0] for r in cur.fetchall()]
+    if not accounts:
+        DELETE(new_path)
+        log.info("style update %s skipped: the style changed meanwhile", rid)
+    else:
+        log.info("style update %s saved for %s", rid, accounts)
+    return accounts
+
+
 # ── reuse a style on another channel ─────────────────────────────────────────
 # A style belongs to the person who uploaded it. Any of their channels can use
 # it: the row is copied and points at the same private zip (zips are never
@@ -337,6 +370,11 @@ def list_styles(uid: str = Depends(verify_id_token)) -> dict:
                     " WHERE user_id = %s AND status = 'done' AND video_path IS NOT NULL AND parent_id IS NULL"
                     " ORDER BY style_path, created_at DESC", (uid,))
         previews = dict(cur.fetchall())
+        # a style that just took new pieces has a new zip: fall back to the channel's newest video
+        cur.execute("SELECT DISTINCT ON (account_id) account_id, video_path FROM renders"
+                    " WHERE user_id = %s AND status = 'done' AND video_path IS NOT NULL AND parent_id IS NULL"
+                    " ORDER BY account_id, created_at DESC", (uid,))
+        by_account = dict(cur.fetchall())
     out, seen = [], {}
     for acc, name, desc, files, size, at, path in rows:
         # the same zip (reused, or uploaded again on another channel) shows once
@@ -346,8 +384,8 @@ def list_styles(uid: str = Depends(verify_id_token)) -> dict:
                    "size_bytes": size, "uploaded_at": at.isoformat(), "used_by": [], "preview_url": None}
             out.append(hit)
         hit["used_by"].append(acc)
-        if not hit["preview_url"] and previews.get(path):
-            hit["preview_url"] = _video_url(previews[path])
+        if not hit["preview_url"] and (previews.get(path) or by_account.get(acc)):
+            hit["preview_url"] = _video_url(previews.get(path) or by_account[acc])
         seen[path] = seen[(name, files, size)] = hit
     return {"styles": out}
 
@@ -634,6 +672,18 @@ async def drawn(account_id: str, project_id: str, render_id: str, request: Reque
                         " RETURNING render_id, status, step, video_path, error, created_at, finished_at", (path, render_id))
             out = cur.fetchone()
             cur.execute("UPDATE projects SET status = 'exported', updated_at = NOW() WHERE project_id = %s", (project_id,))
+            cur.execute("SELECT draw FROM renders WHERE render_id = %s", (render_id,))
+            draw = (cur.fetchone() or [None])[0]
+            if isinstance(draw, str):
+                draw = json.loads(draw)
+            if out is not None and (draw or {}).get("library"):
+                try:
+                    cur.execute("SAVEPOINT lib")
+                    promote_style(cur, render_id)
+                    cur.execute("RELEASE SAVEPOINT lib")
+                except Exception as exc:
+                    cur.execute("ROLLBACK TO SAVEPOINT lib")
+                    log.error("style update %s failed: %s", render_id, exc)
         conn.commit()
     return {"render": _render_out(out)}
 
