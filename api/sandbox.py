@@ -12,8 +12,9 @@ SDK sends). A ticket can only touch its own user's renders:
 POST /sandbox/claim       {edits_only}        next queued render of this user + everything to make it
 POST /sandbox/step        {step}              progress note for the app
 POST /sandbox/live        {name, data_b64}    live storyboard file (progress.json, NNN.jpg)
-POST /sandbox/upload-url  {name}              signed PUT URL: final.mp4, edited.mp4, work.zip
-POST /sandbox/finish      {ok, reply, error, cuts}
+POST /sandbox/upload-url  {name}              signed PUT URL: final.mp4, edited.mp4, work.zip, site.zip, audio.m4a
+POST /sandbox/finish      {ok, reply, error, cuts, draw}   draw = kit style: frames are drawn on the
+                                              creator's device (status 'drawing', migration 0048)
 POST /sandbox/bye                             execution is exiting
 POST /sandbox/v1/messages                     Claude (streaming only; model, max_tokens,
                                               custom tools only, and a cost cap per render
@@ -61,7 +62,13 @@ ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 LIVE_NAME = re.compile(r"^(progress\.json|\d{3}\.jpg)$")
 UPLOADS = {"final.mp4": ("video/mp4", "remixes/{uid}/animate/{rid}.mp4", 300_000_000),
            "edited.mp4": ("video/mp4", "remixes/{uid}/animate/{rid}-edit.mp4", 300_000_000),
-           "work.zip": ("application/zip", "renders/{rid}/work.zip", 50_000_000)}
+           "work.zip": ("application/zip", "renders/{rid}/work.zip", 50_000_000),
+           # kit styles: the skill folder with the video's plan (served to the creator's browser by
+           # animate.draw_site) and the finished sound; the browser draws the frames (migration 0048)
+           "site.zip": ("application/zip", "renders/{rid}/site.zip", 200_000_000),
+           "audio.m4a": ("audio/mp4", "renders/{rid}/audio.m4a", 50_000_000)}
+DRAW_KEYS = {"page": str, "fps": (int, float), "width": int, "height": int, "duration": (int, float),
+             "ready": str, "draw": str, "canvas": str}
 ALLOWED_BODY = {"model", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "temperature",
                 "top_p", "top_k", "stop_sequences", "metadata", "thinking"}
 
@@ -313,6 +320,24 @@ class FinishBody(BaseModel):
     reply: str = ""
     error: str = ""
     cuts: bool = False        # the worker uploaded edited.mp4 = the parent's timeline cuts on the new video
+    draw: dict | None = None  # kit style: how the browser draws the frames (see clean_draw)
+
+
+def clean_draw(d: dict) -> dict:
+    """The worker's draw.json: page (path in site.zip + query), fps, width, height, duration,
+    and three JS expressions run inside that page: ready (true once loaded), draw (draws time t)
+    and canvas (the canvas to grab)."""
+    out = {}
+    for k, kind in DRAW_KEYS.items():
+        v = d.get(k)
+        if not isinstance(v, kind) or isinstance(v, bool):
+            raise ValueError(f"draw.{k} missing or wrong")
+        out[k] = v[:1000] if isinstance(v, str) else v
+    if out["page"].startswith("/") or ".." in out["page"].split("?")[0].split("/"):
+        raise ValueError("draw.page must be a path inside the skill folder")
+    if not (1 <= out["fps"] <= 60 and 64 <= out["width"] <= 2160 and 64 <= out["height"] <= 3840 and 1 <= out["duration"] <= 600):
+        raise ValueError("draw size, fps or duration out of range")
+    return out
 
 
 @router.post("/finish")
@@ -323,9 +348,20 @@ def finish(body: FinishBody, authorization: str | None = Header(default=None)) -
             rid, uid = s["render_id"], s["user_id"]
             ok = body.ok
             path = f"remixes/{uid}/animate/{rid}.mp4"
-            if ok and not EXISTS(path):
+            draw = None
+            if ok and body.draw is not None and not s["parent_id"]:
+                try:
+                    draw = clean_draw(body.draw)
+                except ValueError as exc:
+                    ok, body.error = False, str(exc)
+                if ok and not (EXISTS(f"renders/{rid}/site.zip") and EXISTS(f"renders/{rid}/audio.m4a")):
+                    ok, body.error = False, "the plan or the sound was not uploaded"
+            elif ok and not EXISTS(path):
                 ok, body.error = False, "no video was uploaded"
-            if ok:
+            if ok and draw is not None:
+                cur.execute("UPDATE renders SET status = 'drawing', step = 'Drawing on your device', draw = %s::jsonb"
+                            " WHERE render_id = %s", (json.dumps(draw), rid))
+            elif ok:
                 cur.execute("UPDATE renders SET status = 'done', step = 'Done', video_path = %s, reply = %s, finished_at = NOW()"
                             " WHERE render_id = %s", (path, body.reply[:500] if s["parent_id"] else None, rid))
                 cur.execute("UPDATE projects SET status = 'exported', updated_at = NOW() WHERE project_id = %s", (s["project_id"],))
@@ -347,7 +383,7 @@ def finish(body: FinishBody, authorization: str | None = Header(default=None)) -
             cur.execute("UPDATE sandbox_sessions SET render_id = NULL, expires_at = NOW() + make_interval(secs => %s)"
                         " WHERE token_hash = %s", (IDLE_SECONDS, s["hash"]))
         conn.commit()
-    log.info("sandbox render %s %s", rid, "done" if ok else f"failed: {body.error[:200]}")
+    log.info("sandbox render %s %s", rid, ("drawing" if draw else "done") if ok else f"failed: {body.error[:200]}")
     return {"ok": ok}
 
 
