@@ -16,6 +16,10 @@ Steps per render:
     as an unprivileged user without this process's env. It reads SKILL.md and
     writes /work/output/final.mp4.
  4. Upload final.mp4 + work.zip (code/plans, for later edits) and POST /sandbox/finish.
+    Kit styles that draw in a web browser (three.js, canvas): this job does NOT draw.
+    The agent writes the plan + the soundtrack and /work/output/draw.json; we upload
+    the skill folder (site.zip) + audio.m4a and the creator's own browser draws the
+    frames (status 'drawing', api/animate.py draw_site + drawn, migration 0048).
 
 Chat edits (migration 0043): a render with parent_id restores the parent's work
 files and changes only what the creator asked; the parent's timeline cuts are
@@ -116,8 +120,11 @@ class Api:
                     f.write(chunk)
         return dest
 
-    def finish(self, ok: bool, reply: str = "", error: str = "", cuts: bool = False) -> None:
-        self.post("finish", {"ok": ok, "reply": reply[:500], "error": error[:500], "cuts": cuts})
+    def finish(self, ok: bool, reply: str = "", error: str = "", cuts: bool = False, draw: dict | None = None) -> None:
+        body = {"ok": ok, "reply": reply[:500], "error": error[:500], "cuts": cuts}
+        if draw is not None:
+            body["draw"] = draw
+        self.post("finish", body)
 
     def bye(self) -> None:
         try:
@@ -224,7 +231,8 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
     {"name": "progress", "description": "Tell the user in a few words what you are doing now (e.g. 'Planning 18 shots', 'Rendering frames').",
      "input_schema": {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"]}},
-    {"name": "done", "description": "Call once /work/output/final.mp4 exists and you checked it. Ends the job.",
+    {"name": "done", "description": "Call once /work/output/final.mp4 exists and you checked it (for a skill that draws in a browser: once "
+     "/work/output/draw.json and /work/output/audio.m4a exist). Ends the job.",
      "input_schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}},
 ]
 
@@ -241,7 +249,44 @@ NOTES_RULE = ("Before you call done, write /work/NOTES.md for whoever edits this
               "the exact commands to render and to mix the sound, and one line per shot with its time range and what it shows.")
 
 
+BROWSER_HINTS = re.compile(r"three\.js|three\.module|webgl|puppeteer|playwright|headless|chrome|<canvas|getContext\(", re.I)
+
+
+def draws_in_browser(skill_dir: Path) -> bool:
+    """A kit style whose pictures are drawn by a web page (three.js / canvas). Only picks the prompt;
+    the agent itself decides by writing draw.json."""
+    if not any(skill_dir.rglob("*.html")):
+        return False
+    for f in list(skill_dir.rglob("*.md"))[:40] + list(skill_dir.rglob("*.mjs"))[:40] + list(skill_dir.rglob("*.html"))[:10]:
+        try:
+            if BROWSER_HINTS.search(f.read_text(errors="ignore")[:200_000]):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def browser_prompt(skill_dir: Path, info: dict) -> str:
+    return f"""THIS SKILL DRAWS ITS PICTURES IN A WEB BROWSER. There is no browser on this machine and you must NOT draw, render or screenshot any frame or still: the creator's own device draws the video in their browser from your plan, after you finish. Node 22 and Python (numpy, scipy) are installed for the skill's other tools. Do this instead of rendering:
+1. Follow the skill up to the step where it would draw: write its plan / film files for THIS voiceover and run its own checks until they pass (that replaces looking at stills). Keep the skill's normal, full-quality settings: the creator's graphics card does the drawing.
+2. Sound: make the complete final soundtrack the way the skill does (voice, effects, music, its own mixer), exactly {info['duration']} s long or the plan's length. If its mixer needs a video file, give it a black silent video of the right size, fps and length (ffmpeg -f lavfi -i color=black:s=WxH:r=FPS:d=SECONDS) and take the audio out of its result. Save it as /work/output/audio.m4a (AAC).
+3. Write /work/output/draw.json, how the browser draws the video:
+   {{"page": "...", "fps": 24, "width": 720, "height": 1280, "duration": 45.2, "ready": "...", "draw": "...", "canvas": "..."}}
+   - page: the HTML page that draws, as a path relative to {skill_dir} (e.g. "kit/page.html?film=../films/x/film.js&w=720&h=1280"), with the query string the skill's own render tool passes. The folder {skill_dir} is served as-is by a web server, so the page's relative links work, but a path inside the query must NOT start with "/": write it relative to the file that loads it (a module's import() resolves from that module's own folder).
+   - fps, width, height: what the skill's own render step uses. duration: the video length in seconds.
+   - ready: a JavaScript expression that is true once the page has loaded the video (e.g. "window.ready").
+   - draw: a JavaScript expression that draws the picture at time t in seconds (e.g. "render(t)"); it may return a promise.
+   - canvas: a JavaScript expression for the canvas that holds the finished picture (e.g. "C" or "document.querySelector('canvas')").
+   Read the skill's own render tool to see exactly how it drives the page, and copy that.
+4. Check that draw.json, audio.m4a and the plan files exist, then call done. Do not make final.mp4.
+Be quick and cheap: this should take a few minutes. Read only the files the skill tells you to, write the plan once, fix only what the checks name. Call progress with a short note at each stage (the creator sees it). Before done, write /work/NOTES.md: the plan files and the exact commands that made the plan and the sound."""
+
+
 def system_prompt(skill_dir: Path, info: dict) -> str:
+    browser = browser_prompt(skill_dir, info) if draws_in_browser(skill_dir) else ""
+    RENDER_PART = f"""Deliver /work/output/final.mp4 (the format the skill asks for; if it does not say: 1080x1920, H.264, AAC, voice on top). Work inside /work (scratch space is yours). Run the skill's setup once if it has one. Check stills before the full render, fix what looks wrong, then render once and check the result with ffprobe and a few frames. Use every CPU core for the render (several processes) when the skill shows how.
+
+You have about {int(MAX_MINUTES)} minutes in total, so do not loop on polish: one round of stills, fixes, then the full render. Call progress with a short note at each stage (the creator sees it). {NOTES_RULE} Call done when final.mp4 is ready."""
     return f"""You are the animation renderer inside SwipeUp Animation. A creator uploaded their own animation skill; your job is to make ONE finished video with it, exactly the way they would on their own computer with Claude Code.
 
 The skill folder is {skill_dir} . Read {skill_dir}/SKILL.md first and follow it. Its workflow, style rules, file names and tools win over anything you would do by default. Copy the closest worked example in the skill rather than starting from scratch.
@@ -253,10 +298,11 @@ Inputs (already prepared from the creator's Studio project, in /work/input):
 - words.json: word timings [start_s, end_s, word] (lowercase, no punctuation) from the voice engine. words_display.json: same with the original spelling and punctuation.
   These timings are exact, so if the skill's workflow aligns or transcribes audio to get word times, you can use words.json instead (convert it to whatever format the skill's files expect).
 Voice length {info['duration']} s, {info['words']} words.
+This machine has no internet. If the skill records its own voice or calls a voice or other outside service, use voice.wav and words.json instead, in the format the skill accepts for an own recording (resample and split it as needed, keep every word). If the skill writes its own script or story, everything spoken comes from script.txt as it is; follow the skill for everything else (pictures, shots, captions, sound).
 
-Deliver /work/output/final.mp4 (the format the skill asks for; if it does not say: 1080x1920, H.264, AAC, voice on top). Work inside /work (scratch space is yours). Run the skill's setup once if it has one. Check stills before the full render, fix what looks wrong, then render once and check the result with ffprobe and a few frames. Use every CPU core for the render (several processes) when the skill shows how.
+{browser or RENDER_PART}
 
-You have about {int(MAX_MINUTES)} minutes in total, so do not loop on polish: one round of stills, fixes, then the full render. Call progress with a short note at each stage (the creator sees it). {NOTES_RULE} Call done when final.mp4 is ready. There is no human to ask: decide yourself."""
+There is no human to ask: decide yourself."""
 
 
 def shot_block(shot, fps: float) -> str:
@@ -436,7 +482,7 @@ def run_agent(api, rid, system_text: str, first: str, tools=None, max_minutes: f
         messages.append({"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in msg.content]})
         calls = [b for b in msg.content if b.type == "tool_use"]
         if not calls:
-            if (WORK / "output" / "final.mp4").exists():
+            if (WORK / "output" / "final.mp4").exists() or (WORK / "output" / "draw.json").exists():
                 return "finished"
             messages.append({"role": "user", "content": [{"type": "text", "text": "Keep going until /work/output/final.mp4 exists, then call done."}]})
             continue
@@ -486,6 +532,45 @@ def finish_upload(api) -> None:
                     and _inside_work(p) and p.is_file() and p.stat().st_size < 2_000_000:
                 zf.write(p, str(rel))
     api.upload("work.zip", zpath)
+
+
+SITE_SKIP = {".wav", ".mp3", ".flac", ".ogg", ".aiff", ".aif", ".m4a", ".mp4", ".mov", ".zip", ".npz", ".npy", ".pt", ".onnx", ".pkl"}
+
+
+def finish_draw_upload(api, skill_dir: Path) -> dict:
+    """Kit style: upload the skill folder with the video's plan (site.zip, what the browser loads)
+    and the soundtrack; returns draw.json for the API."""
+    out = WORK / "output"
+    draw_file, audio = out / "draw.json", out / "audio.m4a"
+    if not _inside_work(draw_file) or not _inside_work(audio) or audio.stat().st_size < 1000:
+        raise RuntimeError("the plan or the soundtrack is missing")
+    draw = json.loads(draw_file.read_text())
+    if not isinstance(draw, dict):
+        raise RuntimeError("draw.json is not an object")
+    page = str(draw.get("page", "")).split("?")[0]
+    if not page or not (skill_dir / page).is_file():
+        raise RuntimeError(f"draw.json names a page that doesn't exist: {page}")
+    zpath = WORK / "tmp" / "site.zip"
+    zpath.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+        for p in skill_dir.rglob("*"):
+            if p.is_file() and _inside_work(p) and p.suffix.lower() not in SITE_SKIP and p.stat().st_size < 30_000_000 \
+                    and "__pycache__" not in p.parts and "node_modules" not in p.parts:
+                zf.write(p, str(p.relative_to(skill_dir)))
+    api.upload("site.zip", zpath)
+    api.upload("audio.m4a", audio)
+    try:   # plan + code for later edits, like a drawn video
+        wz = WORK / "tmp" / "work.zip"
+        with zipfile.ZipFile(wz, "w", zipfile.ZIP_DEFLATED) as zf:
+            for p in WORK.rglob("*"):
+                rel = p.relative_to(WORK)
+                if p.suffix in (".py", ".json", ".txt", ".md", ".sh", ".js", ".mjs", ".html") and rel.parts[0] not in ("home", "tmp") \
+                        and _inside_work(p) and p.is_file() and p.stat().st_size < 2_000_000:
+                    zf.write(p, str(rel))
+        api.upload("work.zip", wz)
+    except Exception as exc:
+        log.warning("work.zip upload failed: %s", exc)
+    return draw
 
 
 def restore_work(api, parent: dict) -> None:
@@ -921,6 +1006,12 @@ def process(api, job: dict) -> int:
                 summary = run_agent(api, rid, system_prompt(skill_dir, info), "Make the video now. Start by reading the SKILL.md.")
             finally:
                 live.stop("finishing")
+        if not parent_id and (WORK / "output" / "draw.json").exists():
+            api.step("Sending the plan to your device")
+            draw = finish_draw_upload(api, skill_dir)
+            api.finish(True, reply=summary or "", draw=draw)
+            log.info("render %s planned for the browser: %s", rid, (summary or "")[:300])
+            return 0
         api.step("Uploading the video")
         finish_upload(api)
         cuts = False

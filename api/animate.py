@@ -19,6 +19,8 @@ GET    /styles                                         every style this user upl
 PUT    /account/{id}/style/use   {from_account}        give this channel a style the user already has
 POST   /account/{id}/projects/{pid}/animate            queue a render
 GET    /account/{id}/projects/{pid}/animate            latest render (status, step, video_url)
+GET    /draw-site/{rid}/{sig}/{path}                    kit styles: the skill folder for the creator's browser (no login; sig)
+POST   /account/{id}/projects/{pid}/animate/{rid}/drawn  the browser's drawn video (raw MP4) -> sound added -> done
 GET    /animate/me                                     {allowed, admin} for the signed-in user
 GET    /admin/animate-access                           admins: access requests + allow-list
 POST   /admin/animate-access     {who, note}           admins: approve (email or UID)
@@ -30,6 +32,9 @@ VOICE_BUCKET (shared with voice.py).
 from __future__ import annotations
 
 import datetime
+import functools
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -41,7 +46,8 @@ from typing import Callable
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from auth import assert_account_owner, verify_id_token
@@ -392,12 +398,18 @@ def _video_url(path: str | None) -> str | None:
 def _render_out(r) -> dict | None:
     if r is None:
         return None
-    return {"render_id": str(r[0]), "status": r[1], "step": r[2], "video_url": _video_url(r[3]), "error": r[4],
-            "created_at": r[5].isoformat(), "finished_at": r[6].isoformat() if r[6] else None}
+    out = {"render_id": str(r[0]), "status": r[1], "step": r[2], "video_url": _video_url(r[3]), "error": r[4],
+           "created_at": r[5].isoformat(), "finished_at": r[6].isoformat() if r[6] else None}
+    draw = r[7] if len(r) > 7 else None
+    if r[1] == "drawing" and draw:
+        if isinstance(draw, str):
+            draw = json.loads(draw)
+        out["draw"] = {**draw, "site": f"/draw-site/{r[0]}/{_site_sig(str(r[0]))}/"}
+    return out
 
 
 def _latest(cur, project_id: str):
-    cur.execute("SELECT render_id, status, step, video_path, error, created_at, finished_at FROM renders"
+    cur.execute("SELECT render_id, status, step, video_path, error, created_at, finished_at, draw FROM renders"
                 " WHERE project_id = %s AND parent_id IS NULL ORDER BY created_at DESC LIMIT 1", (project_id,))
     return cur.fetchone()
 
@@ -480,6 +492,127 @@ def start_animate(account_id: str, project_id: str, uid: str = Depends(verify_id
         conn.commit()
     start_runner(uid)
     return {"render": _render_out(row)}
+
+
+# ── kit styles: the creator's browser draws the frames (migration 0048) ──────
+# The animate job wrote the plan into the skill folder (renders/{rid}/site.zip)
+# and mixed the sound (renders/{rid}/audio.m4a). The app loads the page named in
+# renders.draw inside an iframe from THIS origin (not the app's), so the skill's
+# own code never runs next to the user's login. A small bridge script, added to
+# every HTML page served here, draws a frame on request and hands back the picture.
+_SITE_KEY = (os.getenv("DRAW_SITE_SECRET") or ("draw-site:" + os.getenv("DATABASE_URL", ""))).encode()
+_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs": "text/javascript", ".json": "application/json",
+          ".css": "text/css", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+          ".svg": "image/svg+xml", ".gif": "image/gif", ".ttf": "font/ttf", ".otf": "font/otf", ".woff": "font/woff",
+          ".woff2": "font/woff2", ".wasm": "application/wasm", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json",
+          ".mp3": "audio/mpeg", ".wav": "audio/wav", ".txt": "text/plain; charset=utf-8"}
+MAX_DRAWN_BYTES = 31 * 1024 * 1024   # Cloud Run's request limit is 32 MiB
+
+BRIDGE = """<script>(function(){var P=window.parent;function E(x){return(0,eval)(x)}
+window.addEventListener('message',async function(e){if(e.source!==P)return;var m=e.data||{};
+if(m.cmd==='ready'){try{var ok=!!E(m.ready);P.postMessage({id:m.id,ok:ok},'*')}catch(err){P.postMessage({id:m.id,ok:false,error:String(err)},'*')}}
+if(m.cmd==='frame'){try{var r=(new Function('t','return ('+m.draw+')'))(m.t);if(r&&r.then)await r;var b=await createImageBitmap(E(m.canvas));P.postMessage({id:m.id,bmp:b},'*',[b])}catch(err){P.postMessage({id:m.id,error:String(err&&err.stack||err).slice(0,500)},'*')}}});
+window.addEventListener('error',function(e){P.postMessage({pageError:String(e.message||e).slice(0,500)},'*')});
+window.addEventListener('unhandledrejection',function(e){P.postMessage({pageError:String(e.reason&&e.reason.message||e.reason).slice(0,500)},'*')});
+})();</script>"""
+
+
+def _site_sig(rid: str) -> str:
+    return hmac.new(_SITE_KEY, rid.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+@functools.lru_cache(maxsize=4)
+def _site_zip(rid: str) -> zipfile.ZipFile:
+    return zipfile.ZipFile(io.BytesIO(GET(f"renders/{rid}/site.zip")))
+
+
+def _with_bridge(html: bytes) -> bytes:
+    low = html[:400].lower()
+    at = html.find(b">") + 1 if low.lstrip().startswith(b"<!doctype") else 0
+    return html[:at] + BRIDGE.encode() + html[at:]
+
+
+@router.get("/draw-site/{rid}/{sig}/{path:path}")
+def draw_site(rid: str, sig: str, path: str) -> Response:
+    if not _UUID.fullmatch(rid) or not hmac.compare_digest(sig, _site_sig(rid)):
+        raise HTTPException(status_code=404, detail="not found")
+    if not path or path.endswith("/"):
+        path += "index.html"
+    if path.startswith("/") or ".." in path.split("/"):
+        raise HTTPException(status_code=404, detail="not found")
+    try:
+        zf = _site_zip(rid)
+        data = zf.read(path)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="not found")
+    except Exception as exc:
+        log.warning("draw-site %s/%s: %s", rid, path, exc)
+        raise HTTPException(status_code=404, detail="not found")
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".html":
+        data = _with_bridge(data)
+    return Response(data, media_type=_TYPES.get(ext, "application/octet-stream"),
+                    headers={"Cache-Control": "private, max-age=3600", "Cross-Origin-Resource-Policy": "cross-origin"})
+
+
+def _mux(video: bytes, audio: bytes) -> bytes:
+    """The browser's silent video + the job's sound -> the finished MP4 (no re-encode)."""
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        v, a, o = os.path.join(d, "v.mp4"), os.path.join(d, "a.m4a"), os.path.join(d, "o.mp4")
+        with open(v, "wb") as f:
+            f.write(video)
+        with open(a, "wb") as f:
+            f.write(audio)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", v, "-i", a, "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                        "-shortest", "-movflags", "+faststart", o], check=True, timeout=120)
+        with open(o, "rb") as f:
+            return f.read()
+
+
+def _put_video(path: str, data: bytes) -> None:
+    _gcs_bucket().blob(path).upload_from_string(data, content_type="video/mp4")
+
+
+MUX: Callable = _mux
+PUT_VIDEO: Callable = _put_video
+
+
+@router.post("/account/{account_id}/projects/{project_id}/animate/{render_id}/drawn")
+async def drawn(account_id: str, project_id: str, render_id: str, request: Request, uid: str = Depends(verify_id_token)) -> dict:
+    assert_account_owner(account_id, uid)
+    if not _UUID.fullmatch(render_id):
+        raise HTTPException(status_code=404, detail="render not found")
+    with get_pool().connection() as conn, conn.cursor() as cur:
+        _check_project(cur, account_id, project_id)
+        cur.execute("SELECT status, user_id FROM renders WHERE render_id = %s AND project_id = %s", (render_id, project_id))
+        row = cur.fetchone()
+    if row is None or row[1] != uid:
+        raise HTTPException(status_code=404, detail="render not found")
+    if row[0] != "drawing":
+        raise HTTPException(status_code=409, detail="this video isn't waiting to be drawn")
+    video = await request.body()
+    if len(video) < 10_000 or len(video) > MAX_DRAWN_BYTES:
+        raise HTTPException(status_code=413, detail="the drawn video is empty or too big")
+    import asyncio
+    try:
+        audio = await asyncio.to_thread(GET, f"renders/{render_id}/audio.m4a")
+        final = await asyncio.to_thread(MUX, video, audio)
+    except Exception as exc:
+        log.error("drawn %s: mux failed: %s", render_id, exc)
+        raise HTTPException(status_code=422, detail="couldn't add the sound to the drawn video")
+    path = f"remixes/{uid}/animate/{render_id}.mp4"
+    await asyncio.to_thread(PUT_VIDEO, path, final)
+    with get_pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE renders SET status = 'done', step = 'Done', video_path = %s, finished_at = NOW()"
+                        " WHERE render_id = %s AND status = 'drawing'"
+                        " RETURNING render_id, status, step, video_path, error, created_at, finished_at", (path, render_id))
+            out = cur.fetchone()
+            cur.execute("UPDATE projects SET status = 'exported', updated_at = NOW() WHERE project_id = %s", (project_id,))
+        conn.commit()
+    return {"render": _render_out(out)}
 
 
 # ── access admin (one-tap Approve) ───────────────────────────────────────────
