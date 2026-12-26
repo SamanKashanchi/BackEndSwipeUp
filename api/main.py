@@ -213,11 +213,44 @@ class ViewBody(BaseModel):
     video_id: str
 
 
+# The scraper (ContentEngine CreatorScraper/demand.py) stops fetching for a
+# channel that has seen no video for system_config fetch_quiet_after_days
+# (default 7). When such a channel sees a video again, start the scraper job
+# right away instead of waiting for the next scheduled run, so new videos
+# arrive while the user swipes through what is already there.
+_COMING_BACK_SQL = (
+    "SELECT COALESCE(MAX(last_seen_at) < NOW() - COALESCE("
+    "    (SELECT (value #>> '{}')::int FROM system_config"
+    "      WHERE key = 'fetch_quiet_after_days'), 7) * INTERVAL '1 day', FALSE)"
+    "  FROM interactions WHERE account_id = %s"
+)
+
+
+def _coming_back(cur, account_id: str) -> bool:
+    """True when the channel's last seen video is older than the quiet
+    window, i.e. this view/swipe brings a paused channel back. Never raises:
+    a failure here must not lose the swipe."""
+    try:
+        cur.execute("SAVEPOINT coming_back")
+        cur.execute(_COMING_BACK_SQL, (account_id,))
+        row = cur.fetchone()
+        cur.execute("RELEASE SAVEPOINT coming_back")
+        return bool(row and row[0])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("coming_back check failed for %s: %s", account_id, exc)
+        try:
+            cur.execute("ROLLBACK TO SAVEPOINT coming_back")
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
 @app.post("/swipe", status_code=status.HTTP_202_ACCEPTED)
 def post_swipe(body: SwipeBody, uid: str = Depends(verify_id_token)) -> dict:
     assert_account_owner(body.account_id, uid)
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
+            back = _coming_back(cur, body.account_id)
             cur.execute(
                 "INSERT INTO interactions"
                 "    (account_id, user_id, video_id, first_seen_at, last_seen_at,"
@@ -235,6 +268,8 @@ def post_swipe(body: SwipeBody, uid: str = Depends(verify_id_token)) -> dict:
                 ),
             )
         conn.commit()
+    if back:
+        refresh_trigger.request_refresh(reason=f"channel back:{body.account_id}")
     return {"accepted": True}
 
 
@@ -245,6 +280,7 @@ def post_view(body: ViewBody, uid: str = Depends(verify_id_token)) -> dict:
     assert_account_owner(body.account_id, uid)
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
+            back = _coming_back(cur, body.account_id)
             cur.execute(
                 "INSERT INTO interactions"
                 "    (account_id, user_id, video_id, first_seen_at, last_seen_at)"
@@ -254,6 +290,8 @@ def post_view(body: ViewBody, uid: str = Depends(verify_id_token)) -> dict:
                 (body.account_id, uid, body.video_id),
             )
         conn.commit()
+    if back:
+        refresh_trigger.request_refresh(reason=f"channel back:{body.account_id}")
     return {"accepted": True}
 
 
