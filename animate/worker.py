@@ -64,8 +64,6 @@ EDIT_MODEL = os.getenv("ANIMATE_EDIT_MODEL", "claude-sonnet-5-6")
 # $ per million tokens (input, output); cache writes 1.25x input, cache reads 0.05x input.
 PRICES = {"claude-opus-5-6": (4, 20), "claude-opus-5-5": (4, 20), "claude-sonnet-5-6": (2, 10), "claude-sonnet-5-5": (2, 10)}
 WORK = Path(os.getenv("ANIMATE_WORK", "/work"))
-CPUS = int(os.getenv("ANIMATE_CPUS", "8"))   # the job's vCPUs (deploy-animate.yml); os.cpu_count() can report the host's
-CHROME = os.getenv("ANIMATE_CHROME", "/usr/local/bin/chrome")   # headless Chrome wrapper (Dockerfile): software WebGL, no sandbox
 
 
 # ── swipeup-api (the only thing this job can talk to) ────────────────────────
@@ -211,7 +209,7 @@ def build_inputs(api, spec: dict, inp: Path) -> dict:
 # ── agent ────────────────────────────────────────────────────────────────────
 
 TOOLS = [
-    {"name": "bash", "description": f"Run a bash command in /work (Linux, {CPUS} vCPU, no GPU, python3, ffmpeg, node 22, headless Chrome). Returns stdout+stderr (long output is cut). "
+    {"name": "bash", "description": "Run a bash command in /work (Linux, 4 vCPU, python3, pip, ffmpeg). Returns stdout+stderr (long output is cut). "
      "Default timeout 600 s, max 1800 s. Run long renders in the foreground with a timeout big enough.",
      "input_schema": {"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["command"]}},
     {"name": "write_file", "description": "Create or overwrite a text file (absolute path or relative to /work).",
@@ -239,13 +237,6 @@ EDIT_TOOLS = TOOLS[:-1] + [
      "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}},
 ]
 
-# Skills that draw in a browser (three.js / WebGL) run on Chrome's software renderer here.
-BROWSER_RULES = f"""Skills that draw in a browser: Chrome is installed (the CHROME env var and /usr/bin/google-chrome point to it) and draws WebGL in SOFTWARE, without a GPU, about 1 to 3 s per 720p frame per process. So:
-- If the skill has a GPU/renderer option, choose the software one (e.g. --gpu soft / swiftshader).
-- Use a lower quality setting where the skill has one (samples/passes about 4 to 6, not 12 or more), so the full render takes under about 20 minutes.
-- Render in parallel: split the video into {CPUS} time ranges, one render process each, then join them (ffmpeg concat) and mix the sound the way the skill does.
-- Chrome can lose its WebGL context at random: those frames come out black and suspiciously fast (e.g. 0.03 s per picture). After every Chrome render check for black frames (ffmpeg -vf blackdetect=d=0.05:pix_th=0.05) and render the broken range again before you join or deliver."""
-
 NOTES_RULE = ("Before you call done, write /work/NOTES.md for whoever edits this video later: which files make the video, "
               "the exact commands to render and to mix the sound, and one line per shot with its time range and what it shows.")
 
@@ -265,8 +256,6 @@ Voice length {info['duration']} s, {info['words']} words.
 
 Deliver /work/output/final.mp4 (the format the skill asks for; if it does not say: 1080x1920, H.264, AAC, voice on top). Work inside /work (scratch space is yours). Run the skill's setup once if it has one. Check stills before the full render, fix what looks wrong, then render once and check the result with ffprobe and a few frames. Use every CPU core for the render (several processes) when the skill shows how.
 
-If the skill records its own voice, calls a voice service or any other outside service: this machine has no internet, so use voice.wav and words.json instead, in the format the skill accepts for an own recording (resample and cut it as needed, but keep every spoken word as it is). If the skill writes its own script or story, use the words of script.txt for everything that is spoken, and follow the skill's own rules for everything else (pictures, shots, captions, sound).
-{BROWSER_RULES}
 You have about {int(MAX_MINUTES)} minutes in total, so do not loop on polish: one round of stills, fixes, then the full render. Call progress with a short note at each stage (the creator sees it). {NOTES_RULE} Call done when final.mp4 is ready. There is no human to ask: decide yourself."""
 
 
@@ -312,7 +301,6 @@ Rules:
 - Check ONE still of the changed shot (from the final file) and the duration with ffprobe. Same length as before, or fix it.
 - Update /work/NOTES.md (add a line for this change; create it with the render commands if it is missing).
 - Call progress with a short note at each stage. Call done with one plain sentence for the creator on what you changed.
-{BROWSER_RULES}
 You have at most {int(EDIT_MAX_MINUTES)} minutes, but a small change should take 1 to 2. There is no human to ask: decide yourself."""
 
 
@@ -351,7 +339,7 @@ def _clean_env() -> dict:
     home = WORK / "home"
     home.mkdir(parents=True, exist_ok=True)
     return {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1",
-            "OMP_NUM_THREADS": "1", "TMPDIR": str(WORK / "tmp"), "CHROME": CHROME, "PYTHON": "python3"}
+            "OMP_NUM_THREADS": "1", "TMPDIR": str(WORK / "tmp")}
 
 
 def run_tool(name: str, args: dict, ctx: dict):
@@ -801,9 +789,7 @@ Do this:
 2. Changed lines: update the caption text/tokens to the new words, and redraw the shots of those lines so they show what the new words say, in the skill's style. Keep every other shot as it is.
 3. Render the WHOLE video with every CPU core, mix the sound and encode exactly as the video was made before, to /work/output/final.mp4. Check: duration about {info['duration']} s, and one still per changed shot (view_image).
 4. Update /work/NOTES.md. Call done with one plain sentence for the creator.
-Be fast and cheap: aim for about 10 tool calls. If the change can't work (for example the code can't be found), call cannot with a short reason.
-{BROWSER_RULES}
-You have at most {int(EDIT_MAX_MINUTES)} minutes."""
+Be fast and cheap: aim for about 10 tool calls. If the change can't work (for example the code can't be found), call cannot with a short reason. You have at most {int(EDIT_MAX_MINUTES)} minutes."""
 
 
 def words_near(inp: Path, at_sec, span: float = 2.0) -> str:
