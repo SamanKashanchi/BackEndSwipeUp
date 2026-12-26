@@ -1,6 +1,7 @@
 """Script step for SwipeUp Animation: Feel -> Hook -> Structure, for one saved Reel.
 
-GET  /script/options     emotions, hook types, structures (one source of truth)
+GET  /script/options     emotions, hook types, structures (one source of truth); with
+                         ?account_id= also what the channel's own skill has decided
 POST /script/source      a saved Reel: its caption/metrics + topic + the feeling it gave
 POST /script/hooks       3 hooks for (topic, emotion) + the structure that fits best
 POST /script/build       the 5-beat script (beat 1 = the picked hook)
@@ -106,8 +107,16 @@ PRICES = {"claude-opus-5-5": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0), "cla
 
 
 @router.get("/script/options")
-def script_options(uid: str = Depends(verify_id_token)) -> dict:
+def script_options(account_id: str | None = None, uid: str = Depends(verify_id_token)) -> dict:
+    """With `account_id`, `style` says what this channel's own skill has decided already, so the
+    app can skip those choices. None when the skill brings no SCRIPT.md."""
+    style = None
+    if account_id:
+        assert_account_owner(account_id, uid)
+        with get_pool().connection() as conn, conn.cursor() as cur:
+            style = _account_style(cur, account_id)
     return {
+        "style": {k: style[k] for k in ("feeling", "structure", "hooks", "length")} if style else None,
         "emotions": EMOTIONS,
         "hook_types": HOOK_TYPES,
         "structures": STRUCTURES,
@@ -275,7 +284,7 @@ def structure_guide(structure: str) -> str:
 
 # ── The channel's own script rules ───────────────────────────────────────────
 # An uploaded animation skill may bring SCRIPT.md next to its SKILL.md: how this channel tells its
-# stories. Frontmatter (all optional): `feeling`, `structure`, `hooks` (up to 3 ids, comma separated).
+# stories. Frontmatter (all optional): `feeling`, `structure`, `hooks` (up to 3 ids, comma separated), `length` (seconds).
 # A `## <feeling id>` section is only sent when that feeling is picked, the rest always.
 
 STYLE_CHARS = 16_000
@@ -292,7 +301,8 @@ def parse_style_script(text: str) -> dict:
     return {"always": always.strip()[:STYLE_CHARS], "feelings": feelings,
             "feeling": next(iter(ids("feeling", EMOTION_BY_ID)), None),
             "structure": next(iter(ids("structure", STRUCTURE_BY_ID)), None),
-            "hooks": list(dict.fromkeys(ids("hooks", HOOK_BY_ID)))[:3]}
+            "hooks": list(dict.fromkeys(ids("hooks", HOOK_BY_ID)))[:3],
+            "length": min(MAX_LEN, max(MIN_LEN, int(sec[0]))) if (sec := re.findall(r"\d+", meta.get("length", ""))) else None}
 
 
 @functools.lru_cache(maxsize=128)  # a stored zip never changes: every upload gets a new path
@@ -314,6 +324,12 @@ def _channel_style(path: str | None) -> dict:
     except Exception as exc:  # a script without the channel's rules beats no script
         log.warning("script rules of style %s: %s", path, exc)
         return {}
+
+
+def _account_style(cur, account_id: str) -> dict:
+    cur.execute("SELECT storage_path FROM animation_styles WHERE account_id = %s", (account_id,))
+    row = cur.fetchone()
+    return _channel_style(row[0] if row else None)
 
 
 def channel_rules(ctx: dict, emotion: str | None) -> str:
@@ -469,11 +485,10 @@ def _context(brief: Brief) -> dict:
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             video = _fetch_video(cur, brief.video_id)
-            cur.execute("SELECT storage_path FROM animation_styles WHERE account_id = %s", (brief.account_id,))
-            style = cur.fetchone()
+            style = _account_style(cur, brief.account_id)
     if video is None:
         raise HTTPException(status_code=404, detail="saved Reel not found")
-    return {"video": video, "style": _channel_style(style[0] if style else None)}
+    return {"video": video, "style": style}
 
 
 def _brief_text(ctx: dict) -> str:

@@ -1,8 +1,9 @@
 """An uploaded skill's SCRIPT.md decides how hook, structure and script are written."""
 import io
 import zipfile
+from unittest.mock import MagicMock
 
-import pytest
+from fastapi import HTTPException
 
 import animate
 import script
@@ -13,6 +14,7 @@ name: teddy
 feeling: amused
 structure: story
 hooks: comparison, nonsense, list
+length: 55 s
 ---
 # How this channel talks
 Dry and short.
@@ -46,6 +48,8 @@ def test_parse():
 def test_unknown_ids_are_ignored():
     s = script.parse_style_script("---\nname: a\nfeeling: hungry\nstructure: poem\n---\nDry.")
     assert (s["feeling"], s["structure"], s["hooks"]) == (None, None, [])
+    assert s["length"] is None
+    assert script.parse_style_script("---\nlength: 900\n---\nDry.")["length"] == script.MAX_LEN
 
 
 def test_read_from_the_stored_zip(monkeypatch):
@@ -81,3 +85,20 @@ def test_without_rules_nothing_changes(client):
     client.post("/script/hooks", json={"brief": BRIEF, "emotion": "amused"})
     assert "channel_rules" not in client.calls[0][0]
     assert script.hook_types(FAKE_CTX, "amused") == script.EMOTION_BY_ID["amused"]["hooks"]
+
+
+def test_options_tell_what_the_skill_decided(client, monkeypatch):
+    assert client.get("/script/options").json()["style"] is None
+    monkeypatch.setattr(script, "_account_style", lambda cur, a: script.parse_style_script(MD) if a == "acc1" else {})
+    monkeypatch.setattr(script, "get_pool", MagicMock())
+    r = client.get("/script/options", params={"account_id": "acc1"}).json()
+    assert r["style"] == {"feeling": "amused", "structure": "story", "hooks": ["comparison", "list"], "length": 55}
+    assert len(r["emotions"]) == 6
+    assert client.get("/script/options", params={"account_id": "other"}).json()["style"] is None
+
+
+def test_options_of_a_foreign_channel_are_refused(client, monkeypatch):
+    def no(a, u):
+        raise HTTPException(status_code=403)
+    monkeypatch.setattr(script, "assert_account_owner", no)
+    assert client.get("/script/options", params={"account_id": "acc1"}).status_code == 403
