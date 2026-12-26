@@ -66,7 +66,9 @@ UPLOADS = {"final.mp4": ("video/mp4", "remixes/{uid}/animate/{rid}.mp4", 300_000
            # kit styles: the skill folder with the video's plan (served to the creator's browser by
            # animate.draw_site) and the finished sound; the browser draws the frames (migration 0048)
            "site.zip": ("application/zip", "renders/{rid}/site.zip", 200_000_000),
-           "audio.m4a": ("audio/mp4", "renders/{rid}/audio.m4a", 50_000_000)}
+           "audio.m4a": ("audio/mp4", "renders/{rid}/audio.m4a", 50_000_000),
+           # the style zip with pieces this video added to its library (animate.promote_style)
+           "style.zip": ("application/zip", "renders/{rid}/style.zip", 200_000_000)}
 DRAW_KEYS = {"page": str, "fps": (int, float), "width": int, "height": int, "duration": (int, float),
              "ready": str, "draw": str, "canvas": str}
 ALLOWED_BODY = {"model", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "temperature",
@@ -321,6 +323,16 @@ class FinishBody(BaseModel):
     error: str = ""
     cuts: bool = False        # the worker uploaded edited.mp4 = the parent's timeline cuts on the new video
     draw: dict | None = None  # kit style: how the browser draws the frames (see clean_draw)
+    library: dict | None = None  # {added: [{name, what}], files: [...]}: new pieces saved into the style
+
+
+def clean_library(d: dict | None) -> dict | None:
+    if not isinstance(d, dict):
+        return None
+    added = [{"name": str(a.get("name", ""))[:60], "what": str(a.get("what", ""))[:200]}
+             for a in (d.get("added") or [])[:20] if isinstance(a, dict) and a.get("name")]
+    files = [str(f)[:200] for f in (d.get("files") or [])[:40]]
+    return {"added": added, "files": files} if added and files else None
 
 
 def clean_draw(d: dict) -> dict:
@@ -358,13 +370,27 @@ def finish(body: FinishBody, authorization: str | None = Header(default=None)) -
                     ok, body.error = False, "the plan or the sound was not uploaded"
             elif ok and not EXISTS(path):
                 ok, body.error = False, "no video was uploaded"
+            library = clean_library(body.library) if ok and not s["parent_id"] else None
+            if library and not EXISTS(f"renders/{rid}/style.zip"):
+                library = None
             if ok and draw is not None:
+                if library:   # saved into the style once the creator's device has drawn the video
+                    draw["library"] = library
                 cur.execute("UPDATE renders SET status = 'drawing', step = 'Drawing on your device', draw = %s::jsonb"
                             " WHERE render_id = %s", (json.dumps(draw), rid))
             elif ok:
                 cur.execute("UPDATE renders SET status = 'done', step = 'Done', video_path = %s, reply = %s, finished_at = NOW()"
                             " WHERE render_id = %s", (path, body.reply[:500] if s["parent_id"] else None, rid))
                 cur.execute("UPDATE projects SET status = 'exported', updated_at = NOW() WHERE project_id = %s", (s["project_id"],))
+                if library:
+                    from animate import promote_style
+                    try:
+                        cur.execute("SAVEPOINT lib")
+                        promote_style(cur, str(rid))
+                        cur.execute("RELEASE SAVEPOINT lib")
+                    except Exception as exc:   # the video is fine without it
+                        cur.execute("ROLLBACK TO SAVEPOINT lib")
+                        log.error("style update %s failed: %s", rid, exc)
                 edited = f"remixes/{uid}/animate/{rid}-edit.mp4"
                 if body.cuts and s["parent_id"] and EXISTS(edited):
                     cur.execute("UPDATE renders SET edit_segments = (SELECT edit_segments FROM renders WHERE render_id = %s),"

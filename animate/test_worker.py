@@ -347,3 +347,66 @@ def test_progress_storyboard(tmp_path, monkeypatch):
     st = json.loads(sent["remixes/uid1/animate/live/rid1/progress.json"])
     assert st["shots"][0]["still"] and not st["shots"][1]["still"] and st["frames"]["done"] == 6
     assert "remixes/uid1/animate/live/rid1/000.jpg" in sent
+
+
+def test_new_pieces_go_back_into_style(tmp_path, monkeypatch):
+    """A piece the agent adds to the style's library is saved into the style (every channel of this
+    user on that zip), without this video's own film files; edits and other users don't change."""
+    import animate
+    root = tmp_path / "bucket"; work = tmp_path / "work"
+    if os.geteuid() == 0:
+        for d in [tmp_path, *tmp_path.parents][:4]:
+            os.chmod(d, os.stat(d).st_mode | 0o711)
+    monkeypatch.setattr(worker, "WORK", work)
+    monkeypatch.setattr(worker, "LINGER_SECONDS", 0.5)
+    root.mkdir()
+    sandbox_api(root, monkeypatch)
+    monkeypatch.setattr(animate, "GET", lambda p: (root / p).read_bytes())
+    monkeypatch.setattr(animate, "PUT", lambda p, d: ((root / p).parent.mkdir(parents=True, exist_ok=True), (root / p).write_bytes(d)))
+    monkeypatch.setattr(animate, "DELETE", lambda p: (root / p).unlink(missing_ok=True))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("mystyle/SKILL.md", "---\nname: test\n---\nMake a video.")
+        zf.writestr("mystyle/kit/things.js", "export const THINGS = {cat: 1};\n")
+    (root / "styles/acc1").mkdir(parents=True); (root / "styles/acc1/s.zip").write_bytes(buf.getvalue())
+    (root / "voice").mkdir()
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=300:d=1.5", "-ar", "44100", str(root / "voice/0.mp3")], check=True)
+    import psycopg
+    conn = psycopg.connect(DSN, autocommit=True)
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM sandbox_sessions"); cur.execute("DELETE FROM projects"); cur.execute("DELETE FROM animation_styles")
+        for acc, uid in (("acc1", "uid1"), ("acc3", "uid1"), ("acc2", "uid2")):
+            cur.execute("INSERT INTO animation_styles (account_id, user_id, name, storage_path, file_count, size_bytes)"
+                        " VALUES (%s, %s, 'test', 'styles/acc1/s.zip', 2, 10)", (acc, uid))
+        cur.execute("INSERT INTO projects (account_id, user_id, video_id, status) VALUES ('acc1','uid1','v1','visuals') RETURNING project_id")
+        pid = cur.fetchone()[0]
+        cur.execute("INSERT INTO scripts (project_id, beats, emotion, structure, length_sec) VALUES (%s, %s, 'x', 'x', 45)",
+                    (pid, json.dumps([{"label": "a", "text": "A goat."}])))
+        cur.execute("INSERT INTO voiceover_lines (project_id, beat_index, text, voice_id, speed, model, storage_path)"
+                    " VALUES (%s, 0, 'A goat.', 'calm_narrator', 1, 'm', 'voice/0.mp3')", (pid,))
+        cur.execute("INSERT INTO renders (project_id, account_id, user_id, style_path) VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip') RETURNING render_id", (pid,))
+        rid = cur.fetchone()[0]
+    lib = {"added": [{"name": "goat", "what": "a goat; things.goat"}], "files": ["kit/things.js", "films/x/film.js", "../../etc/passwd"]}
+    fake = FakeClient([
+        [("write_file", {"path": "skill/mystyle/kit/things.js", "content": "export const THINGS = {cat: 1, goat: 2};\n"}),
+         ("write_file", {"path": "skill/mystyle/films/x/film.js", "content": "goat()"}),
+         ("write_file", {"path": "output/library.json", "content": json.dumps(lib)}),
+         ("bash", {"command": "ffmpeg -v error -y -f lavfi -i color=c=orange:s=1080x1920:d=2 -i input/voice.wav "
+                              "-c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output/final.mp4"})],
+        [("done", {"summary": "made it"})],
+    ])
+    monkeypatch.setattr(worker.anthropic, "Anthropic", lambda **kw: fake)
+    new_ticket(conn, monkeypatch)
+    assert worker.main() == 0
+    assert "NEW THINGS FOR THE STYLE" in fake.system[0]
+    with conn.cursor() as cur:
+        cur.execute("SELECT status FROM renders WHERE render_id = %s", (rid,))
+        assert cur.fetchone()[0] == "done"
+        cur.execute("SELECT account_id, storage_path FROM animation_styles ORDER BY account_id")
+        paths = dict(cur.fetchall())
+    assert paths["acc2"] == "styles/acc1/s.zip"                                  # someone else's row: untouched
+    assert paths["acc1"] == paths["acc3"] != "styles/acc1/s.zip"                 # both of uid1's channels moved on
+    z = zipfile.ZipFile(root / paths["acc1"])
+    assert z.read("mystyle/kit/things.js").decode().count("goat") == 1
+    assert "mystyle/SKILL.md" in z.namelist() and not any("films" in n for n in z.namelist())
+    assert (root / "styles/acc1/s.zip").exists()                                  # old zip kept for past renders

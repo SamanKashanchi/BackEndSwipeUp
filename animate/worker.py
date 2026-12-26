@@ -33,6 +33,7 @@ ANIMATE_EDIT_MAX_TURNS (60), ANIMATE_LINGER_SECONDS (600).
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -120,10 +121,13 @@ class Api:
                     f.write(chunk)
         return dest
 
-    def finish(self, ok: bool, reply: str = "", error: str = "", cuts: bool = False, draw: dict | None = None) -> None:
+    def finish(self, ok: bool, reply: str = "", error: str = "", cuts: bool = False, draw: dict | None = None,
+               library: dict | None = None) -> None:
         body = {"ok": ok, "reply": reply[:500], "error": error[:500], "cuts": cuts}
         if draw is not None:
             body["draw"] = draw
+        if library is not None:
+            body["library"] = library
         self.post("finish", body)
 
     def bye(self) -> None:
@@ -245,6 +249,10 @@ EDIT_TOOLS = TOOLS[:-1] + [
      "input_schema": {"type": "object", "properties": {"reason": {"type": "string"}}, "required": ["reason"]}},
 ]
 
+LIBRARY_RULE = """NEW THINGS FOR THE STYLE: if this video needs an object, prop, set, pose, character or effect that the skill's library doesn't have yet, add it to the library itself, the way the skill says new pieces are added (its library file, its list of things / poses, and its own test), not as one-off code inside this video's own files. Draw it in the same look as the existing pieces and keep it general (no words, names or details that only this story uses), so later videos can reuse it. Don't change or remove existing pieces. If you added anything, write /work/output/library.json:
+{{"added": [{{"name": "short name", "what": "one line: what it is and how to use it"}}], "files": ["every library file you changed or added, as a path relative to {skill_dir}"]}}
+List only library files, never this video's own plan, script, film or sound files. Run the skill's own checks after adding. Skip library.json if you added nothing."""
+
 NOTES_RULE = ("Before you call done, write /work/NOTES.md for whoever edits this video later: which files make the video, "
               "the exact commands to render and to mix the sound, and one line per shot with its time range and what it shows.")
 
@@ -301,6 +309,8 @@ Voice length {info['duration']} s, {info['words']} words.
 This machine has no internet. If the skill records its own voice or calls a voice or other outside service, use voice.wav and words.json instead, in the format the skill accepts for an own recording (resample and split it as needed, keep every word). If the skill writes its own script or story, everything spoken comes from script.txt as it is; follow the skill for everything else (pictures, shots, captions, sound).
 
 {browser or RENDER_PART}
+
+{LIBRARY_RULE.format(skill_dir=skill_dir)}
 
 There is no human to ask: decide yourself."""
 
@@ -571,6 +581,68 @@ def finish_draw_upload(api, skill_dir: Path) -> dict:
     except Exception as exc:
         log.warning("work.zip upload failed: %s", exc)
     return draw
+
+
+LIB_EXT = {".js", ".mjs", ".ts", ".py", ".json", ".md", ".txt", ".svg", ".css", ".html", ".glsl", ".yaml", ".yml"}
+
+
+def file_hashes(root: Path) -> dict:
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*") if p.is_file() and not p.is_symlink()}
+
+
+def library_update(skill_dir: Path, style_zip: bytes, before: dict) -> tuple[dict, Path] | None:
+    """New pieces the agent added to the style's library (output/library.json) -> the style zip with
+    those files swapped in, so the next video of this style has them. Only listed library files that
+    really changed go back; this video's own films / plans never do."""
+    lib_file = WORK / "output" / "library.json"
+    if not lib_file.is_file() or not _inside_work(lib_file):
+        return None
+    try:
+        lib = json.loads(lib_file.read_text())
+    except ValueError:
+        log.warning("library.json is not JSON")
+        return None
+    root = WORK / "skill"
+    added = [{"name": str(a.get("name", ""))[:60], "what": str(a.get("what", ""))[:200]}
+             for a in (lib.get("added") or []) if isinstance(a, dict) and a.get("name")][:20]
+    files = {}
+    for f in (lib.get("files") or [])[:40]:
+        p = (skill_dir / str(f)).resolve()
+        try:
+            rel = str(p.relative_to(root.resolve()))
+        except ValueError:
+            continue
+        parts = Path(rel).parts
+        if (not p.is_file() or p.suffix.lower() not in LIB_EXT or p.stat().st_size > 2_000_000
+                or {"films", "film", "output", "node_modules", "__pycache__"} & {x.lower() for x in parts}):
+            continue
+        if hashlib.sha256(p.read_bytes()).hexdigest() != before.get(rel):
+            files[rel] = p
+    if not added or not files:
+        return None
+    out = WORK / "tmp" / "style.zip"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(style_zip)) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for i in src.infolist():
+            if i.filename not in files:
+                dst.writestr(i, src.read(i))
+        for rel, p in files.items():
+            dst.write(p, rel)
+    log.info("style library: %s in %s", [a["name"] for a in added], list(files))
+    return {"added": added, "files": sorted(files)}, out
+
+
+def send_library(api, skill_dir: Path, style_zip: bytes, before: dict) -> dict | None:
+    try:
+        up = library_update(skill_dir, style_zip, before)
+        if up is None:
+            return None
+        api.upload("style.zip", up[1])
+        return up[0]
+    except Exception as exc:   # the video still ships without it
+        log.warning("style library not saved: %s", exc)
+        return None
 
 
 def restore_work(api, parent: dict) -> None:
@@ -969,7 +1041,9 @@ def process(api, job: dict) -> int:
         (WORK / "output").mkdir(parents=True)
         (WORK / "tmp").mkdir()
         api.step("Loading your style")
-        skill_dir = safe_extract(api.download(job["style_url"], WORK / "tmp" / "skill.zip").read_bytes(), WORK / "skill")
+        style_zip = api.download(job["style_url"], WORK / "tmp" / "skill.zip").read_bytes()
+        skill_dir = safe_extract(style_zip, WORK / "skill")
+        before = file_hashes(WORK / "skill")
         (WORK / "tmp" / "skill.zip").unlink()
         api.step("Preparing the voiceover")
         info = build_inputs(api, job, WORK / "input")
@@ -1009,7 +1083,7 @@ def process(api, job: dict) -> int:
         if not parent_id and (WORK / "output" / "draw.json").exists():
             api.step("Sending the plan to your device")
             draw = finish_draw_upload(api, skill_dir)
-            api.finish(True, reply=summary or "", draw=draw)
+            api.finish(True, reply=summary or "", draw=draw, library=send_library(api, skill_dir, style_zip, before))
             log.info("render %s planned for the browser: %s", rid, (summary or "")[:300])
             return 0
         api.step("Uploading the video")
@@ -1018,7 +1092,8 @@ def process(api, job: dict) -> int:
         if parent_id and kind != "redo":     # a redo changes the timing, so old cuts don't fit
             api.step("Putting your cuts back")
             cuts = carry_cuts(api, parent)
-        api.finish(True, reply=summary or "", cuts=cuts)
+        library = None if parent_id else send_library(api, skill_dir, style_zip, before)
+        api.finish(True, reply=summary or "", cuts=cuts, library=library)
         log.info("render %s done: %s", rid, (summary or "")[:300])
         return 0
     except CannotDo as exc:

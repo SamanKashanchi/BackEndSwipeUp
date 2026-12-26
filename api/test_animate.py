@@ -238,3 +238,26 @@ def test_reuse_own_style_on_another_channel(env):
         conn.commit()
     assert c.get("/styles").json() == {"styles": []}
     assert c.put("/account/acc2/style/use", json={"from_account": "acc1"}).status_code == 404
+
+
+def test_drawn_video_saves_new_pieces_into_style(env, monkeypatch):
+    c, pid, store, started, pool = env
+    monkeypatch.setattr(animate, "MUX", lambda v, a: v + a)
+    monkeypatch.setattr(animate, "PUT_VIDEO", lambda p, d: store.__setitem__(p, d))
+    store["styles/acc1/s.zip"] = _zip({"k/SKILL.md": SKILL, "k/things.js": "cat"})
+    with pool.connection() as conn:
+        conn.execute("INSERT INTO animation_styles (account_id, user_id, name, storage_path, file_count, size_bytes)"
+                     " VALUES ('acc1', 'uid1', 'k', 'styles/acc1/s.zip', 2, 10)")
+        rid = conn.execute("INSERT INTO renders (project_id, account_id, user_id, style_path, status, draw)"
+                           " VALUES (%s, 'acc1', 'uid1', 'styles/acc1/s.zip', 'drawing', %s) RETURNING render_id",
+                           (pid, json.dumps({"page": "p.html", "library": {"added": [{"name": "goat"}], "files": ["things.js"]}}))).fetchone()[0]
+        conn.commit()
+    store[f"renders/{rid}/audio.m4a"] = b"a"
+    store[f"renders/{rid}/style.zip"] = _zip({"k/SKILL.md": SKILL, "k/things.js": "cat goat"})
+    r = c.post(f"/account/acc1/projects/{pid}/animate/{rid}/drawn", content=b"v" * 20000)
+    assert r.status_code == 200 and r.json()["render"]["status"] == "done"
+    with pool.connection() as conn:
+        path = conn.execute("SELECT storage_path FROM animation_styles WHERE account_id = 'acc1'").fetchone()[0]
+    assert path != "styles/acc1/s.zip" and zipfile.ZipFile(io.BytesIO(store[path])).read("k/things.js") == b"cat goat"
+    styles = c.get("/styles").json()["styles"]
+    assert styles[0]["preview_url"]                       # the new zip still shows the channel's newest video
