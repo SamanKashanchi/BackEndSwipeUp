@@ -74,3 +74,9 @@ def test_insight_no_transcript_no_ai(client):
 
 def test_insight_404(client):
     assert client.get("/account/acc1/videos/nope/insight").status_code == 404
+
+
+def test_breakout_batch(client):
+    j = client.post("/account/acc1/videos/breakout", json={"video_ids": ["vi_5", "vi_0", "nope", ""]}).json()
+    assert j["breakout"]["vi_5"] >= 10 and j["breakout"]["vi_0"] < 2 and "nope" not in j["breakout"]
+    assert client.calls == []
