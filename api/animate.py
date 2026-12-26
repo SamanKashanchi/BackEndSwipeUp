@@ -508,17 +508,40 @@ _TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".mjs":
           ".mp3": "audio/mpeg", ".wav": "audio/wav", ".txt": "text/plain; charset=utf-8"}
 MAX_DRAWN_BYTES = 31 * 1024 * 1024   # Cloud Run's request limit is 32 MiB
 
-BRIDGE = """<script>(function(){var P=window.parent;function E(x){return(0,eval)(x)}
+# The page draws a frame, the bridge grabs it as an ImageBitmap for the app. A <canvas> is grabbed
+# as-is; an <svg> (2D kits draw SVG) is copied with the page's CSS, fonts, images and referenced
+# defs inlined, then turned into a picture, because createImageBitmap can't take an <svg>.
+SVG_GRAB = r"""var XL='http://www.w3.org/1999/xlink',DU={},CSS=null;
+function du(u){if(!DU[u])DU[u]=fetch(u).then(function(r){return r.blob()}).then(function(b){return new Promise(function(ok){var f=new FileReader();f.onload=function(){ok(f.result)};f.readAsDataURL(b)})}).catch(function(){return u});return DU[u]}
+async function inl(txt,base){var re=/url\(\s*(['"]?)([^'")]+)\1\s*\)/g,out=txt,m;while((m=re.exec(txt))){if(/^(data:|#)/.test(m[2]))continue;out=out.split(m[0]).join('url("'+await du(new URL(m[2],base).href)+'")')}return out}
+async function css(){if(CSS!==null)return CSS;var s='';for(var sh of document.styleSheets){var rs;try{rs=sh.cssRules}catch(e){continue}for(var r of rs)s+=await inl(r.cssText,sh.href||document.baseURI)+'\n'}return CSS=s}
+async function svgShot(el){var c=el.cloneNode(true),w=el.width.baseVal.value||el.getBoundingClientRect().width,h=el.height.baseVal.value||el.getBoundingClientRect().height;
+c.setAttribute('xmlns','http://www.w3.org/2000/svg');c.setAttribute('xmlns:xlink',XL);c.setAttribute('width',w);c.setAttribute('height',h);
+var have=new Set([].map.call(c.querySelectorAll('[id]'),function(x){return x.id})),defs=document.createElementNS('http://www.w3.org/2000/svg','defs'),todo=[c];
+while(todo.length){var n=todo.pop(),refs=(n.outerHTML.match(/(?:url\(\s*['"]?#|href=['"]#)([^'")\s]+)/g)||[]);for(var r of refs){var id=r.replace(/^.*#/,'');if(have.has(id))continue;have.add(id);var t=document.getElementById(id);if(t){var k=t.cloneNode(true);defs.appendChild(k);todo.push(k)}}}
+if(defs.childNodes.length)c.insertBefore(defs,c.firstChild);
+for(var im of c.querySelectorAll('image')){var hr=im.getAttribute('href')||im.getAttributeNS(XL,'href');if(hr&&!/^data:/.test(hr)){im.removeAttributeNS(XL,'href');im.setAttribute('href',await du(new URL(hr,document.baseURI).href))}}
+var st=document.createElementNS('http://www.w3.org/2000/svg','style');st.textContent=await css();c.insertBefore(st,c.firstChild);
+var u=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(c)],{type:'image/svg+xml'})),img=new Image();img.width=w;img.height=h;img.src=u;
+try{await img.decode()}finally{URL.revokeObjectURL(u)}var cv=new OffscreenCanvas(Math.round(w),Math.round(h));cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);return createImageBitmap(cv)}
+async function grab(el){if(el instanceof SVGSVGElement)return svgShot(el);if(!el)throw new Error('the canvas expression found nothing');return createImageBitmap(el)}"""
+
+BRIDGE = ("""<script>(function(){var P=window.parent;function E(x){return(0,eval)(x)}
+""" + SVG_GRAB + """
 window.addEventListener('message',async function(e){if(e.source!==P)return;var m=e.data||{};
 if(m.cmd==='ready'){try{var ok=!!E(m.ready);P.postMessage({id:m.id,ok:ok},'*')}catch(err){P.postMessage({id:m.id,ok:false,error:String(err)},'*')}}
-if(m.cmd==='frame'){try{var r=(new Function('t','return ('+m.draw+')'))(m.t);if(r&&r.then)await r;var b=await createImageBitmap(E(m.canvas));P.postMessage({id:m.id,bmp:b},'*',[b])}catch(err){P.postMessage({id:m.id,error:String(err&&err.stack||err).slice(0,500)},'*')}}});
+if(m.cmd==='frame'){try{var r=(new Function('t','return ('+m.draw+')'))(m.t);if(r&&r.then)await r;var b=await grab(E(m.canvas));P.postMessage({id:m.id,bmp:b},'*',[b])}catch(err){P.postMessage({id:m.id,error:String(err&&err.stack||err).slice(0,500)},'*')}}});
 window.addEventListener('error',function(e){P.postMessage({pageError:String(e.message||e).slice(0,500)},'*')});
 window.addEventListener('unhandledrejection',function(e){P.postMessage({pageError:String(e.reason&&e.reason.message||e.reason).slice(0,500)},'*')});
-})();</script>"""
+})();</script>""")
+
+
+# The bridge's version is part of the signed path, so a changed bridge never meets a cached page.
+_BRIDGE_V = hashlib.sha256(BRIDGE.encode()).hexdigest()[:8]
 
 
 def _site_sig(rid: str) -> str:
-    return hmac.new(_SITE_KEY, rid.encode(), hashlib.sha256).hexdigest()[:32]
+    return hmac.new(_SITE_KEY, f"{rid}:{_BRIDGE_V}".encode(), hashlib.sha256).hexdigest()[:32]
 
 
 @functools.lru_cache(maxsize=4)
