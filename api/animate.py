@@ -13,7 +13,8 @@ script and the voiceover (with word timings) and stores the MP4. The project
 then shows under Library → Exported.
 
 GET    /account/{id}/style                             the channel's style or null
-PUT    /account/{id}/style       {path}                take in an uploaded zip
+PUT    /account/{id}/style       {path}                take in an uploaded zip; an ElevenLabs voice the
+                                                       skill names becomes the channel's voice
 DELETE /account/{id}/style
 GET    /styles                                         every style this user uploaded (any of their channels) + preview_url
 PUT    /account/{id}/style/use   {from_account}        give this channel a style the user already has
@@ -192,7 +193,19 @@ def inspect_skill_zip(data: bytes, fallback_name: str = "My style") -> dict:
         raise HTTPException(status_code=400, detail="no SKILL.md found: zip the skill folder that has SKILL.md in it")
     meta = _frontmatter(zf.read(skill[0]).decode("utf-8", "replace"))
     return {"name": (meta.get("name") or fallback_name)[:80], "description": (meta.get("description") or "")[:500],
-            "file_count": len(infos), "size": total}
+            "file_count": len(infos), "size": total, "voices": _named_voices(zf, infos, skill[0], meta)}
+
+
+_VOICE_FILES = (".md", ".txt", ".json", ".py", ".js", ".mjs", ".ts", ".yaml", ".yml", ".sh", ".toml")
+
+
+def _named_voices(zf: zipfile.ZipFile, infos: list, skill, meta: dict) -> list[str]:
+    """The ElevenLabs voices the skill names: SKILL.md first, then its other text files, top folders first."""
+    from voice import skill_voices
+    rest = sorted((i for i in infos if i is not skill and i.filename.lower().endswith(_VOICE_FILES)
+                   and i.file_size < 300_000 and "node_modules" not in i.filename.split("/")),
+                  key=lambda i: (i.filename.count("/"), i.filename))[:200]
+    return skill_voices(meta, [zf.read(i).decode("utf-8", "replace") for i in (skill, *rest)])
 
 
 # ── access (migration 0041) ──────────────────────────────────────────────────
@@ -312,7 +325,8 @@ def put_style(account_id: str, body: StyleBody, uid: str = Depends(verify_id_tok
         conn.commit()
     # old zips stay: past renders point at them (renders.style_path)
     log.info("style %s uploaded for %s (%d files, old=%s)", info["name"], account_id, info["file_count"], bool(old))
-    return {"style": _style_out(row)}
+    import voice
+    return {"style": _style_out(row), "voice": voice.select_skill_voice(account_id, info["voices"])}
 
 
 # ── new pieces go back into the style ────────────────────────────────────────
@@ -414,7 +428,13 @@ def use_style(account_id: str, body: UseStyleBody, uid: str = Depends(verify_id_
             row = cur.fetchone()
         conn.commit()
     log.info("style %s reused on %s (from %s)", src[0], account_id, body.from_account)
-    return {"style": _style_out(row)}
+    import voice
+    try:
+        wanted = inspect_skill_zip(GET(src[2]))["voices"]
+    except Exception as exc:  # the style is in use already, only its voice stays unknown
+        log.warning("style voice %s: %s", src[2], getattr(exc, "detail", exc))
+        wanted = []
+    return {"style": _style_out(row), "voice": voice.select_skill_voice(account_id, wanted)}
 
 
 @router.delete("/account/{account_id}/style")

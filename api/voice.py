@@ -15,6 +15,10 @@ so lines, saved voice and previews work unchanged. Library rows are left out
 of the public preset list; /voice/options?account_id= adds the ones that
 channel uses. Voices with owner-set custom rates are hidden (they cost more).
 
+A skill can name its voice (see skill_voices). animate.py calls
+select_skill_voice when a channel gets a style, so that voice is found in the
+Voice Library and saved for the channel: the app then opens with it picked.
+
 GET  /voice/options                                  presets, speed range,
                                                      suggested preset per script feeling
 GET  /voice/preview/{voice_id}.mp3                   the voice reading PREVIEW_LINE (made once)
@@ -331,6 +335,15 @@ def _saved_voice(cur, account_id: str) -> dict | None:
     return {"voice_id": r[0], "speed": float(r[1])} if r else None
 
 
+def _save_voice(cur, account_id: str, voice_id: str, speed: float = 1.0) -> None:
+    cur.execute(
+        "INSERT INTO account_voices (account_id, voice_id, speed) VALUES (%s, %s, %s)"
+        " ON CONFLICT (account_id) DO UPDATE SET voice_id = EXCLUDED.voice_id,"
+        "  speed = EXCLUDED.speed, updated_at = NOW()",
+        (account_id, voice_id, _speed(speed)),
+    )
+
+
 def _voiceover_out(cur, account_id: str, project_id: str) -> dict:
     status, beats, emotion = _load_project(cur, account_id, project_id)
     have = _lines(cur, project_id)
@@ -443,12 +456,7 @@ def put_account_voice(account_id: str, body: VoiceBody, uid: str = Depends(verif
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
             _preset(cur, body.voice_id)
-            cur.execute(
-                "INSERT INTO account_voices (account_id, voice_id, speed) VALUES (%s, %s, %s)"
-                " ON CONFLICT (account_id) DO UPDATE SET voice_id = EXCLUDED.voice_id,"
-                "  speed = EXCLUDED.speed, updated_at = NOW()",
-                (account_id, body.voice_id, _speed(body.speed)),
-            )
+            _save_voice(cur, account_id, body.voice_id, body.speed)
             out = _saved_voice(cur, account_id)
         conn.commit()
     return {"voice": out}
@@ -669,6 +677,24 @@ LIBRARY_ADD: Callable = _library_add
 LIBRARY_SEARCH: Callable = _library_search
 
 
+def _library_voices(data: dict) -> list[dict]:
+    voices = []
+    for v in data.get("voices") or []:
+        # Owner-set prices cost more than our plan credits: hide them.
+        if v.get("fiat_rate") is not None or float(v.get("rate") or 1) > 1:
+            continue
+        if not v.get("voice_id") or not v.get("public_owner_id"):
+            continue
+        voices.append({
+            "provider_voice_id": v["voice_id"], "public_owner_id": v["public_owner_id"],
+            "name": (v.get("name") or "Voice")[:40], "description": _library_desc(v),
+            "gender": v.get("gender") or "", "age": v.get("age") or "", "accent": v.get("accent") or "",
+            "use_case": (v.get("use_case") or "").replace("_", " "), "language": v.get("language") or "",
+            "preview_url": v.get("preview_url"), "uses": v.get("cloned_by_count") or 0,
+        })
+    return voices
+
+
 @router.get("/voice/library")
 def voice_library(search: str = "", gender: str = "", page: int = 0,
                   uid: str = Depends(verify_id_token)) -> dict:
@@ -686,21 +712,7 @@ def voice_library(search: str = "", gender: str = "", page: int = 0,
         data = LIBRARY_SEARCH(params)
     except VoiceError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
-    voices = []
-    for v in data.get("voices") or []:
-        # Owner-set prices cost more than our plan credits: hide them.
-        if v.get("fiat_rate") is not None or float(v.get("rate") or 1) > 1:
-            continue
-        if not v.get("voice_id") or not v.get("public_owner_id"):
-            continue
-        voices.append({
-            "provider_voice_id": v["voice_id"], "public_owner_id": v["public_owner_id"],
-            "name": (v.get("name") or "Voice")[:40], "description": _library_desc(v),
-            "gender": v.get("gender") or "", "age": v.get("age") or "", "accent": v.get("accent") or "",
-            "use_case": (v.get("use_case") or "").replace("_", " "), "language": v.get("language") or "",
-            "preview_url": v.get("preview_url"), "uses": v.get("cloned_by_count") or 0,
-        })
-    return {"voices": voices, "has_more": bool(data.get("has_more")), "page": params["page"]}
+    return {"voices": _library_voices(data), "has_more": bool(data.get("has_more")), "page": params["page"]}
 
 
 class LibraryPick(BaseModel):
@@ -713,6 +725,13 @@ class LibraryPick(BaseModel):
 
 @router.post("/voice/library/pick")
 def voice_library_pick(body: LibraryPick, uid: str = Depends(verify_id_token)) -> dict:
+    p = _pick_library_voice(body)
+    return {"voice": {k: p[k] for k in ("voice_id", "name", "description", "gender", "groups")}
+            | {"preview": f"/voice/preview/{p['voice_id']}.mp3"}}
+
+
+def _pick_library_voice(body: LibraryPick) -> dict:
+    """The preset row of a library voice, made (and added to our account) if new."""
     voice_id = f"lib_{body.provider_voice_id}"
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
@@ -734,6 +753,88 @@ def voice_library_pick(body: LibraryPick, uid: str = Depends(verify_id_token)) -
         log.info("library voice %s picked (provider id %s)", voice_id, provider_id)
     with get_pool().connection() as conn:
         with conn.cursor() as cur:
-            p = _preset(cur, voice_id)
-    return {"voice": {k: p[k] for k in ("voice_id", "name", "description", "gender", "groups")}
-            | {"preview": f"/voice/preview/{voice_id}.mp3"}}
+            return _preset(cur, voice_id)
+
+
+# ── The voice a skill asks for ───────────────────────────────────────────────
+
+_ID = r"[A-Za-z0-9]{20,21}(?![A-Za-z0-9_-])"
+# voice_id = "…", "voiceId": "…", ELEVENLABS_VOICE_ID=…, voice: …, /text-to-speech/…, ?voiceId=…
+_VOICE_ID = re.compile(r"(?:voice(?:[ _-]?id)?[\"'`*]*\s*[:=][\s\"'`*]*|text-to-speech/)(" + _ID + ")", re.I)
+# "ElevenLabs voice: Denzel", "Voice: Denzel (ElevenLabs)", on one line
+_VOICE_NAME = re.compile(r"(?i:voice(?:[ _-]?name)?)[\"'`*]*\s*[:=][\s\"'`*]*([A-Z][\w .'-]{1,38}[\w.])")
+
+
+def skill_voices(meta: dict, texts: list[str]) -> list[str]:
+    """The ElevenLabs voices a skill names (ids or names), best first: SKILL.md
+    frontmatter (voice / voice_id / elevenlabs_voice[_id]), then its files in the
+    order given: ids anywhere, names only on a line that says ElevenLabs."""
+    found: list[str] = []
+    for k in ("elevenlabs_voice_id", "elevenlabs_voice", "voice_id", "voice"):
+        v = re.sub(r"\(?\beleven\s?labs\b\)?\s*:?", "", meta.get(k) or "", flags=re.I).strip(" \"'")
+        hit = re.search(r"(?<![A-Za-z0-9_-])" + _ID, v)
+        if v:
+            found.append(hit.group(0) if hit else v[:60])
+    for t in texts:
+        # a real id mixes letters and digits; "voice: storytellerstoryteller" does not
+        found += [i for i in _VOICE_ID.findall(t) if re.search(r"\d", i) and re.search(r"[A-Za-z]", i)]
+        for ln in t.splitlines():
+            if re.search(r"eleven\s?labs", ln, re.I) and not _VOICE_ID.search(ln):
+                found += [n.strip() for n in _VOICE_NAME.findall(ln) if not re.match(r"eleven\s?labs$|.*\b" + _ID, n.strip(), re.I)]
+    return list(dict.fromkeys(found))[:3]
+
+
+def _voice_name(provider_voice_id: str) -> str:
+    """The name behind an id, "" if ElevenLabs does not show it to us."""
+    try:
+        r = httpx.get(f"{ELEVEN}/v1/voices/{provider_voice_id}", headers={"xi-api-key": _key()}, timeout=20)
+    except httpx.HTTPError:
+        return ""
+    return (r.json() or {}).get("name") or "" if r.status_code < 400 else ""
+
+
+VOICE_NAME: Callable = _voice_name
+
+
+def _find_in_library(wanted: str) -> dict | None:
+    """The public library voice with exactly this id, or this name ("Denzel" also
+    fits "Denzel - Deep and warm"; the most used one wins). Never a near miss."""
+    def search(q: str) -> list[dict]:
+        return _library_voices(LIBRARY_SEARCH({"page_size": 100, "page": 0, "include_custom_rates": "false", "search": q[:80]}))
+    if re.fullmatch(_ID, wanted) and re.search(r"\d", wanted):
+        hits = [v for v in search(wanted) if v["provider_voice_id"] == wanted]
+        # ElevenLabs does not document that the search matches ids, so ask for the name too
+        if not hits and (name := VOICE_NAME(wanted)):
+            hits = [v for v in search(name) if v["provider_voice_id"] == wanted]
+    else:
+        w = wanted.lower()
+        hits = [v for v in search(wanted) if re.fullmatch(re.escape(w) + r"(\s*[-–—|,:(].*)?", v["name"].lower())]
+    return max(hits, key=lambda v: v["uses"], default=None)
+
+
+def select_skill_voice(account_id: str, wanted: list[str]) -> dict | None:
+    """Save the first voice a skill names that we can use as the channel's voice.
+    → {wanted, voice} (voice None: not found, the channel keeps its voice), None
+    if the skill names none. Never raises: a style must upload without it."""
+    if not wanted:
+        return None
+    try:
+        for w in wanted:
+            with get_pool().connection() as conn, conn.cursor() as cur:
+                have = next((p for p in _presets(cur) if w in (p["provider_voice_id"], p["voice_id"].removeprefix("lib_"))
+                             or w.lower() == p["name"].lower()), None)
+            if have is None:
+                hit = _find_in_library(w)
+                if hit is None:
+                    continue
+                have = _pick_library_voice(LibraryPick(**{k: hit[k] for k in LibraryPick.model_fields}))
+            with get_pool().connection() as conn:
+                with conn.cursor() as cur:
+                    _save_voice(cur, account_id, have["voice_id"])
+                conn.commit()
+            log.info("skill voice %s -> %s for %s", w, have["voice_id"], account_id)
+            return {"wanted": w, "voice": {"voice_id": have["voice_id"], "name": have["name"]}}
+        log.info("skill voice not found: %s", wanted)
+    except Exception as exc:
+        log.warning("skill voice %s: %s: %s", wanted, type(exc).__name__, exc)
+    return {"wanted": wanted[0], "voice": None}
